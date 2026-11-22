@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.log
+*.pt
+*.engine
+dist/
+build/
+*.exe
+.venv*/
+venv*/
+output.txt
+__pycache__/
+*.jpg
+*.png
+*.mp4
+*.avi
