@@ -20,7 +20,8 @@ test_config = {
             "FETCS42": 1,
             "default": 0,
             "FETAD77": 2,
-            "FETBH36": 3
+            "FETBH36": 3,
+            "FETBH36_IDC": 3
         }
     }
 }
@@ -106,7 +107,7 @@ def test_start_lot_and_inkdot_distance_flow():
     inkdot_distance_handler.configure_handler(test_config)
     
     # Simulate: START_LOT command with CMAP_NAME
-    start_lot_cmd = "CMD=MACH_CMD MID=PROBER-01 TID=202605060659476961 DEVICE_NAME=DEVICE1 CMAP_NAME=FETBH36 LOT_NAME=LOT1 INST_NAME=START_LOT"
+    start_lot_cmd = "CMD=MACH_CMD MID=PROBER-01 TID=202605060659476961 DEVICE_NAME=DEVICE1 CMAP_NAME=FETBH36_IDC LOT_NAME=LOT1 INST_NAME=START_LOT"
     
     print(f"\n1. START_LOT Command:")
     print(f"   {start_lot_cmd}")

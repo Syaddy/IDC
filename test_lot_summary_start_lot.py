@@ -4,7 +4,7 @@ import Inking_Detection_1 as app_module
 from Inking_Detection_1 import MainWindow
 
 
-def test_load_lot_summary_json_populates_wafer_results_from_existing_wafer_dirs(tmp_path):
+def test_load_lot_summary_json_does_not_infer_rows_from_folders_when_json_missing(tmp_path):
     app_module.RESOLVED = {"tink_dir": str(tmp_path)}
     lot_dir = tmp_path / "CMAP01" / "DEV01" / "LOT1.1A"
     lot_dir.mkdir(parents=True)
@@ -27,10 +27,10 @@ def test_load_lot_summary_json_populates_wafer_results_from_existing_wafer_dirs(
 
     loaded = window._load_lot_summary_json_into_results()
 
-    assert loaded is True
-    assert window._wafer_result_summary["1"]["pdpw"] == 7
-    assert window._wafer_result_summary["2"]["pdpw"] == 5
-    assert (lot_dir / "lot_summary.json").exists()
+    assert loaded is False
+    assert window._wafer_result_summary == {}
+    assert window._wafer_result_history == []
+    assert not (lot_dir / "lot_summary.json").exists()
 
 
 def test_load_lot_summary_json_populates_wafer_results_from_wafer_folder_lot_id(tmp_path):
@@ -67,7 +67,7 @@ def test_load_lot_summary_json_populates_wafer_results_from_wafer_folder_lot_id(
     assert window._wafer_result_summary["10"]["pdpw"] == 8
 
 
-def test_load_lot_summary_json_keeps_running_wafer_folders_before_json_entries(tmp_path):
+def test_load_lot_summary_json_only_shows_wafer_ids_present_in_json(tmp_path):
     app_module.RESOLVED = {"tink_dir": str(tmp_path)}
     lot_dir = tmp_path / "CMAP01" / "DEV01" / "LOT1.1A"
     lot_dir.mkdir(parents=True)
@@ -95,7 +95,7 @@ def test_load_lot_summary_json_keeps_running_wafer_folders_before_json_entries(t
     loaded = window._load_lot_summary_json_into_results()
 
     assert loaded is True
-    assert list(window._wafer_result_summary.keys())[:2] == ["2", "1"]
+    assert list(window._wafer_result_summary.keys()) == ["1", "2", "5"]
     assert window._wafer_result_summary["2"]["pdpw"] == 6
     assert window._wafer_result_summary["1"]["pdpw"] == 11
 
@@ -129,3 +129,34 @@ def test_load_lot_summary_json_populates_wafer_results(tmp_path):
     assert len(window._wafer_result_summary) == 2
     assert window._format_wafer_display_name("dq99999.2") == "2"
     assert window._format_wafer_display_name("dq99999.1") == "1"
+
+
+def test_lot_summary_excludes_reference_drawing_entry(tmp_path):
+    app_module.RESOLVED = {"tink_dir": str(tmp_path)}
+    lot_dir = tmp_path / "CMAP01" / "DEV01" / "DQ94823"
+    lot_dir.mkdir(parents=True)
+    for wafer_id in ("DQ94823.3", "DQ94823.9", "DQ94823.23", "DQ94823.Reference Drawing"):
+        (lot_dir / wafer_id).mkdir()
+
+    summary_path = lot_dir / "lot_summary.json"
+    summary_path.write_text(json.dumps({
+        "LotId": "DQ94823",
+        "EqpId": "DEV01",
+        "WaferIDs": ["DQ94823.3", "DQ94823.9", "DQ94823.23", "DQ94823.Reference Drawing"],
+        "GoodDieCount": ["13944", "13909", "13994", "0"],
+    }), encoding="utf-8")
+
+    window = MainWindow.__new__(MainWindow)
+    window._wafer_lot_name = "DQ94823"
+    window._wafer_device_name = "DEV01"
+    window._wafer_control_map_name = "CMAP01"
+    window._wafer_result_summary = {}
+    window._wafer_result_history = []
+
+    loaded = window._load_lot_summary_json_into_results()
+
+    assert loaded is True
+    updated_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert "DQ94823.Reference Drawing" not in updated_summary["WaferIDs"]
+    assert len(updated_summary["WaferIDs"]) == 3
+    assert updated_summary["GoodDieCount"] == ["13944", "13909", "13994"]

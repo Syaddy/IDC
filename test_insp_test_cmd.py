@@ -184,3 +184,17 @@ def test_insp_test_command():
 
 if __name__ == "__main__":
     test_insp_test_command()
+
+
+def test_inspection_handler_routes_insp_commands_to_inspection_parser():
+    import inkdot_distance_handler
+
+    handler = inkdot_distance_handler.get_inspection_handler()
+    command = "CMD=MACH_CMD MID=PROBER-01 TID=123 POS=X1Y1 INST_NAME=INSP_TEST"
+
+    is_valid, error_code, response, _ = handler.process_command(command)
+
+    assert is_valid is True
+    assert error_code == 0
+    assert "INST_NAME=INSP_TEST" in response
+    assert "ECD=0" in response

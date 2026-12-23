@@ -57,12 +57,29 @@ class CameraThread:
             )
         else:
             logging.info(f"✅ [Camera] OpenCV VideoCapture opened successfully")
-        if self.width is not None:
-            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(self.width))
-        if self.height is not None:
-            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(self.height))
+        requested_width = int(self.width) if self.width is not None else None
+        requested_height = int(self.height) if self.height is not None else None
+        width_set = self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, requested_width) if requested_width else None
+        height_set = self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, requested_height) if requested_height else None
         if self.fps is not None and float(self.fps) > 0:
             self.cap.set(cv2.CAP_PROP_FPS, float(self.fps))
+
+        actual_width = int(round(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)))
+        actual_height = int(round(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        requested = f"{requested_width or actual_width}x{requested_height or actual_height}"
+        actual = f"{actual_width}x{actual_height}"
+        if actual_width > 0 and actual_height > 0:
+            logging.info("📷 [Camera] Resolution requested=%s, actual=%s", requested, actual)
+            if ((requested_width and actual_width != requested_width) or
+                    (requested_height and actual_height != requested_height) or
+                    width_set is False or height_set is False):
+                logging.warning(
+                    "⚠️ [Camera] Camera/driver did not accept the requested resolution; "
+                    "video display will use actual capture size %s",
+                    actual,
+                )
+        else:
+            logging.warning("⚠️ [Camera] Could not read actual capture resolution after configuration")
         self._use_baumer = False
 
     def _update_loop(self):
