@@ -1,36 +1,5 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 import sys
-import errno
-from pathlib import Path
-
-project_root = Path(__file__).resolve().parent
-venv_python = (project_root / ".venv64" / "Scripts" / "python.exe").resolve()
-current_python = Path(sys.executable).resolve()
-venv_prefix = Path(sys.prefix).resolve() if getattr(sys, "prefix", None) else None
-is_frozen_app = bool(getattr(sys, "frozen", False)) or hasattr(sys, "_MEIPASS")
-
-# Force the project to run with the bundled virtual environment for source
-# execution. The system Python is incompatible with the pinned NumPy/PyTorch
-# stack used by this app, but a packaged PyInstaller build is already running in
-# its own isolated runtime and must not be blocked by the same check.
-if not is_frozen_app and not (
-    current_python == venv_python
-    or (venv_prefix is not None and str(venv_prefix).lower().endswith(".venv64"))
-):
-    message = (
-        "\nERROR: Wrong Python environment detected.\n"
-        f"Current interpreter: {sys.executable}\n"
-        f"Expected interpreter: {venv_python}\n\n"
-        "Use one of these commands from the project root:\n"
-        "  .\\.venv64\\Scripts\\python.exe .\\Inking_Detection_1.py\n"
-        "  .\\.venv64\\Scripts\\Activate.ps1\n"
-        "  python .\\Inking_Detection_1.py\n\n"
-        "The global Python is using NumPy 2.x, which is incompatible with the\n"
-        "PyTorch/Ultralytics stack in this project.\n"
-    )
-    print(message, file=sys.stderr)
-    sys.exit(1)
-
 import time
 import os
 import ctypes
@@ -38,37 +7,10 @@ import cv2
 import torch
 import json
 import shutil
+from pathlib import Path
 import logging
 import re
 import threading
-
-class SafeFileHandler(logging.FileHandler):
-    """Reopen invalid file streams without emitting logging's stderr traceback."""
-    def emit(self, record):
-        try:
-            super().emit(record)
-        except (OSError, ValueError):
-            pass
-
-    def handleError(self, record):
-        # StreamHandler.emit handles write/flush errors internally by calling
-        # handleError, so catching around super().emit() alone cannot suppress
-        # the traceback. On Windows, stale file handles (especially on network
-        # shares) can fail flush with EINVAL; clear the stream so the next emit
-        # reopens the file instead of printing a logging-error traceback.
-        error = sys.exc_info()[1]
-        if isinstance(error, OSError) and error.errno == errno.EINVAL:
-            stream = self.stream
-            self.stream = None
-            if stream is not None:
-                try:
-                    stream.close()
-                except (OSError, ValueError):
-                    pass
-            return
-        super().handleError(record)
-
-logging.FileHandler = SafeFileHandler
 import queue
 import numpy as np
 import math
@@ -78,19 +20,14 @@ from datetime import datetime
 import ContinueHotKey
 import checkfront
 import utils
-from inkdot_distance_handler import EndLotCommand
-try:
-    import keyboard
-except Exception:
-    keyboard = None
-    logging.warning("keyboard module not installed. Hotkey helper may be unavailable. Install with: pip install keyboard")
+import keyboard
 import gpu_monitor
 import test_command_simulator
 
 from PyQt5 import QtWidgets, QtCore, QtGui
 from PyQt5.QtCore import Qt
 from camera import CameraThread
-from detection import Detector, classify_greyscale_coverage_state, classify_inspection_box_state
+from detection import Detector
 from test_command_simulator import TestCommandSimulator
 
 
@@ -105,7 +42,6 @@ class LoadingDialog(QtWidgets.QDialog):
         layout.setContentsMargins(16, 12, 16, 12)
         self._label = QtWidgets.QLabel(message)
         self._label.setAlignment(Qt.AlignCenter)
-        self._label.setWordWrap(True)
         font = self._label.font()
         font.setPointSize(11)
         self._label.setFont(font)
@@ -114,7 +50,7 @@ class LoadingDialog(QtWidgets.QDialog):
         self._bar.setRange(0, 0)  # indeterminate / busy
         self._bar.setFixedHeight(14)
         layout.addWidget(self._bar)
-        self.setFixedSize(440, 124)
+        self.setFixedSize(420, 100)
 
     def set_message(self, message: str):
         try:
@@ -122,12 +58,6 @@ class LoadingDialog(QtWidgets.QDialog):
             QtWidgets.QApplication.processEvents()
         except Exception:
             pass
-
-    def message(self):
-        try:
-            return str(self._label.text())
-        except Exception:
-            return ""
 
     def set_progress(self, pct: int | None, message: str | None = None):
         """Set determinate progress (0-100). If pct is None, set indeterminate busy state.
@@ -146,29 +76,6 @@ class LoadingDialog(QtWidgets.QDialog):
             QtWidgets.QApplication.processEvents()
         except Exception:
             pass
-
-
-class DraggableDialog(QtWidgets.QDialog):
-    """Frameless dialog that can be dragged anywhere on screen."""
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._drag_position = None
-        self.setWindowFlags(QtCore.Qt.Dialog | QtCore.Qt.FramelessWindowHint | QtCore.Qt.WindowStaysOnTopHint)
-        self.setModal(False)
-
-    def mousePressEvent(self, event):
-        if event.button() == QtCore.Qt.LeftButton:
-            self._drag_position = event.globalPos() - self.frameGeometry().topLeft()
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if event.buttons() & QtCore.Qt.LeftButton and self._drag_position is not None:
-            self.move(event.globalPos() - self._drag_position)
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        self._drag_position = None
-        super().mouseReleaseEvent(event)
 
 # ===== CMAP VISUALIZATION POPUP =====
 class CMAPVisualizerWindow(QtWidgets.QMainWindow):
@@ -191,7 +98,6 @@ class CMAPVisualizerWindow(QtWidgets.QMainWindow):
             self.setWindowIcon(QtGui.QIcon())
         self.grid_data = []  # List of row strings from generated cmap.xml
         self.original_grid_data = []  # List of row strings from original CMAP (Setup_CM)
-        self.greyscale_values = {}  # Store {(col, row): (intensity_pct, coverage_pct)}
         self.load_cmap_data()
         self.load_original_cmap_data()  # Load original for comparison
         self.setup_ui()
@@ -204,17 +110,17 @@ class CMAPVisualizerWindow(QtWidgets.QMainWindow):
         super().showEvent(event)
         self.raise_()
         self.activateWindow()
-        logging.info('âœ… CMAP window shown')
+        logging.info('✅ CMAP window shown')
     
     def changeEvent(self, event):
         """Handle window state changes (minimize/restore)."""
         if event.type() == QtCore.QEvent.WindowStateChange:
             if self.isMinimized():
-                logging.info('âž¡ï¸ CMAP window minimized to taskbar')
+                logging.info('➡️ CMAP window minimized to taskbar')
             elif self.isMaximized():
-                logging.info('â¬†ï¸ CMAP window maximized')
+                logging.info('⬆️ CMAP window maximized')
             else:
-                logging.info('â¬…ï¸ CMAP window restored')
+                logging.info('⬅️ CMAP window restored')
         super().changeEvent(event)
         
     def load_cmap_data(self):
@@ -228,26 +134,25 @@ class CMAPVisualizerWindow(QtWidgets.QMainWindow):
                 for row_elem in data_elem.findall('row'):
                     text = row_elem.text or ""
                     self.grid_data.append(text)
-            logging.info(f'âœ… Loaded CMAP data: {len(self.grid_data)} rows')
+            logging.info(f'✅ Loaded CMAP data: {len(self.grid_data)} rows')
         except Exception as e:
-            logging.error(f'âŒ Failed to load CMAP data: {e}')
+            logging.error(f'❌ Failed to load CMAP data: {e}')
             self.grid_data = []
     
     def load_original_cmap_data(self):
         """Load original CMAP from Setup_CM for comparison."""
         try:
             control_map_name = getattr(self.parent(), '_wafer_control_map_name', None)
-            # if UI shows a visual suffix like _IDC, strip it for Setup_CM lookup
-            if control_map_name and str(control_map_name).upper().endswith('_IDC'):
-                control_map_name_lookup = str(control_map_name)[:-4]
-            else:
-                control_map_name_lookup = control_map_name
-            if str(control_map_name_lookup or '').strip().upper() == 'FET_BB83_AZ':
-                control_map_name_lookup = 'FET_BB83'
             if not control_map_name:
                 logging.debug("No control map name available for original CMAP")
                 return
-            
+            # strip trailing _IDC for lookup but leave UI unchanged
+            cm = str(control_map_name)
+            if cm.upper().endswith('_IDC'):
+                control_map_name_lookup = cm[:-4]
+            else:
+                control_map_name_lookup = cm
+
             # Build path to original CMAP: \\myse01ws2016\Setup_CM\{control_map_name_lookup}\cmap.xml
             original_cmap_path = f"\\\\myse01ws2016\\Setup_CM\\{control_map_name_lookup}\\cmap.xml"
             
@@ -263,7 +168,7 @@ class CMAPVisualizerWindow(QtWidgets.QMainWindow):
                 for row_elem in data_elem.findall('row'):
                     text = row_elem.text or ""
                     self.original_grid_data.append(text)
-            logging.info(f'âœ… Loaded original CMAP data: {len(self.original_grid_data)} rows from {original_cmap_path}')
+            logging.info(f'✅ Loaded original CMAP data: {len(self.original_grid_data)} rows from {original_cmap_path}')
         except Exception as e:
             logging.debug(f"Could not load original CMAP: {e}")
             self.original_grid_data = []
@@ -280,7 +185,7 @@ class CMAPVisualizerWindow(QtWidgets.QMainWindow):
         toolbar = QtWidgets.QHBoxLayout()
         
         # Zoom out button
-        zoom_out_btn = QtWidgets.QPushButton("Zoom -")
+        zoom_out_btn = QtWidgets.QPushButton("🔍−")
         zoom_out_btn.setMaximumWidth(50)
         zoom_out_btn.setToolTip("Zoom out (smaller cells)")
         toolbar.addWidget(zoom_out_btn)
@@ -291,7 +196,7 @@ class CMAPVisualizerWindow(QtWidgets.QMainWindow):
         toolbar.addWidget(self.zoom_label)
         
         # Zoom in button
-        zoom_in_btn = QtWidgets.QPushButton("Zoom +")
+        zoom_in_btn = QtWidgets.QPushButton("🔍+")
         zoom_in_btn.setMaximumWidth(50)
         zoom_in_btn.setToolTip("Zoom in (larger cells)")
         toolbar.addWidget(zoom_in_btn)
@@ -320,7 +225,6 @@ class CMAPVisualizerWindow(QtWidgets.QMainWindow):
         
         # Canvas for visualization
         self.canvas = CMAPCanvas(self.grid_data, original_grid_data=self.original_grid_data)
-        self.canvas.greyscale_values = self.greyscale_values  # Share greyscale values reference
         self.canvas.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
         self.canvas.resize(self.canvas.sizeHint())
         self.canvas.setMinimumSize(self.canvas.sizeHint())
@@ -330,7 +234,7 @@ class CMAPVisualizerWindow(QtWidgets.QMainWindow):
             if cache:
                 for pos in cache:
                     self.canvas.tested_positions.add(pos)
-                logging.info(f"âœ… Applied {len(self.canvas.tested_positions)} cached tested positions to new CMAP window: {cache}")
+                logging.info(f"✅ Applied {len(self.canvas.tested_positions)} cached tested positions to new CMAP window: {cache}")
                 # Schedule a repaint for after the UI is fully initialized
                 QtCore.QTimer.singleShot(100, self.canvas.update)
         scroll_area.setWidget(self.canvas)
@@ -348,7 +252,7 @@ class CMAPVisualizerWindow(QtWidgets.QMainWindow):
         # Status bar
         status_bar = self.statusBar()
         num_cols = max(len(row) for row in self.grid_data) if self.grid_data else 0
-        status_bar.showMessage(f"CMAP Grid: {len(self.grid_data)} rows Ã— {num_cols} cols")
+        status_bar.showMessage(f"CMAP Grid: {len(self.grid_data)} rows × {num_cols} cols")
     
     def _zoom_in(self):
         """Increase zoom level."""
@@ -397,7 +301,7 @@ class CMAPVisualizerWindow(QtWidgets.QMainWindow):
             
             # Ensure positive dimensions
             if available_w <= 0 or available_h <= 0:
-                logging.warning('âš ï¸ Invalid window dimensions for fit')
+                logging.warning('⚠️ Invalid window dimensions for fit')
                 return
             
             # Calculate optimal cell size
@@ -417,9 +321,9 @@ class CMAPVisualizerWindow(QtWidgets.QMainWindow):
             # Trigger redraw
             self.canvas.update()
             
-            logging.info(f'âœ… Auto-fit complete: cell_size={optimal_size}px, zoom={int((optimal_size/20.0)*100)}%')
+            logging.info(f'✅ Auto-fit complete: cell_size={optimal_size}px, zoom={int((optimal_size/20.0)*100)}%')
         except Exception as e:
-            logging.error(f'âŒ Auto-fit failed: {e}')
+            logging.error(f'❌ Auto-fit failed: {e}')
     
     def _on_wheel_zoom(self, delta: int):
         """Handle mouse wheel zoom."""
@@ -463,7 +367,6 @@ class CMAPCanvas(QtWidgets.QWidget):
         self.hidden_cells_from_insp = set()  # Set of (col, row) tuples that are hidden
         self.current_insp_location = None  # e.g., "X9Y6"
         self.displayed_box_states = {}  # Track IDC video box result states for CMAP rendering
-        self.greyscale_values = {}  # Store {(col, row): (intensity_pct, coverage_pct)}
         
         # Track INSP location B/P markers that changed to T
         self.insp_t_markers = set()  # Set of (col, row) tuples marked as T from INSP location
@@ -480,7 +383,7 @@ class CMAPCanvas(QtWidgets.QWidget):
         """
         if (col, row) not in self.tested_positions:
             self.tested_positions.add((col, row))
-            logging.info(f"ðŸŸ¢ Canvas marked position ({col}, {row}) as tested. Total tested: {len(self.tested_positions)}")
+            logging.info(f"🟢 Canvas marked position ({col}, {row}) as tested. Total tested: {len(self.tested_positions)}")
             # Force immediate and aggressive repaint
             self.update()
             self.repaint()  # Synchronous repaint
@@ -491,7 +394,7 @@ class CMAPCanvas(QtWidgets.QWidget):
     def clear_tested_positions(self):
         """Clear all tested positions."""
         self.tested_positions.clear()
-        logging.info("ðŸ”´ Cleared all tested positions")
+        logging.info("🔴 Cleared all tested positions")
         self.update()
     
     def set_inspection_hidden_cells(self, hidden_cells: set, insp_location: str):
@@ -506,7 +409,7 @@ class CMAPCanvas(QtWidgets.QWidget):
         # Accumulate new cells instead of replacing (keeps previous 'T' marks)
         self.hidden_cells_from_insp.update(hidden_cells) if hidden_cells else None
         self.current_insp_location = insp_location
-        logging.info(f"ðŸŽ¯ CMAP canvas: Added {len(hidden_cells) if hidden_cells else 0} marked cells for {insp_location}. Total marked: {len(self.hidden_cells_from_insp)}")
+        logging.info(f"🎯 CMAP canvas: Added {len(hidden_cells) if hidden_cells else 0} marked cells for {insp_location}. Total marked: {len(self.hidden_cells_from_insp)}")
         
         self.update()
 
@@ -515,38 +418,8 @@ class CMAPCanvas(QtWidgets.QWidget):
         if not isinstance(box_states, dict):
             return
         self.displayed_box_states.update(box_states)
-        logging.info(f"ðŸŽ¯ CMAP canvas: updated {len(box_states)} IDC video box states (total={len(self.displayed_box_states)})")
+        logging.info(f"🎯 CMAP canvas: updated {len(box_states)} IDC video box states (total={len(self.displayed_box_states)})")
         self.update()
-    
-    def set_greyscale_values(self, col: int, row: int, intensity_min_or_single, intensity_max: float = None, coverage_pct: float = None):
-        """Update greyscale intensity and coverage values for a specific box position.
-        
-        Supports two calling formats:
-        1. set_greyscale_values(col, row, intensity_min, intensity_max, coverage)
-           - Shows: {65%-70%} C:92%
-        2. set_greyscale_values(col, row, intensity, coverage)
-           - Shows: {85%} C:92%
-        
-        Args:
-            col: Column index (0-based)
-            row: Row index (0-based)
-            intensity_min_or_single: Intensity minimum (if intensity_max provided) or single intensity value
-            intensity_max: Intensity maximum (optional)
-            coverage_pct: Coverage percentage (optional if using format 1)
-        """
-        try:
-            if intensity_max is not None and coverage_pct is not None:
-                # Format 1: (min, max, coverage) - intensity range
-                self.greyscale_values[(col, row)] = (intensity_min_or_single, intensity_max, coverage_pct)
-                logging.debug(f"ðŸŽ¨ Updated greyscale for ({col},{row}): intensity={intensity_min_or_single:.1f}%-{intensity_max:.1f}%, coverage={coverage_pct:.1f}%")
-            else:
-                # Format 2: (intensity, coverage) - single intensity value
-                self.greyscale_values[(col, row)] = (intensity_min_or_single, intensity_max)
-                logging.debug(f"ðŸŽ¨ Updated greyscale for ({col},{row}): intensity={intensity_min_or_single:.1f}%, coverage={intensity_max:.1f}%")
-            self.update()  # Trigger repaint to show new values
-        except Exception as e:
-            logging.debug(f"Error updating greyscale values: {e}")
-    
     
     def get_cell_color_category(self, col: int, row: int) -> str:
         """Determine CMAP cell color category at (col, row).
@@ -739,9 +612,9 @@ class CMAPCanvas(QtWidgets.QWidget):
         if not hasattr(self, '_draw_grid_logged'):
             self._draw_grid_logged = True
             if self.tested_positions:
-                logging.debug(f"ðŸŽ¨ Drawing grid with tested positions: {self.tested_positions}")
+                logging.debug(f"🎨 Drawing grid with tested positions: {self.tested_positions}")
             if self.original_grid_data:
-                logging.debug(f"ðŸŽ¨ Original CMAP available for comparison: {len(self.original_grid_data)} rows")
+                logging.debug(f"🎨 Original CMAP available for comparison: {len(self.original_grid_data)} rows")
         
         green_count = 0
         yellow_count = 0
@@ -821,8 +694,7 @@ class CMAPCanvas(QtWidgets.QWidget):
                     if box_state == 'pass':
                         overlay_color = QtGui.QColor(0, 180, 0, 255)
                     elif box_state == 'fail':
-                        # Use blue for fail/low-coverage to match video overlay (RGB)
-                        overlay_color = QtGui.QColor(0, 0, 255, 255)
+                        overlay_color = QtGui.QColor(255, 0, 0, 255)
                     elif box_state == 'ignore':
                         overlay_color = QtGui.QColor(0, 0, 255, 220)
                     if overlay_color:
@@ -830,71 +702,8 @@ class CMAPCanvas(QtWidgets.QWidget):
                         painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0), 1))
                         painter.drawRect(rect)
                 
-                # Display greyscale intensity and coverage values as text on the box
-                if (col_idx, row_idx) in self.greyscale_values:
-                    try:
-                        values = self.greyscale_values[(col_idx, row_idx)]
-                        # Normalize to (int_min, int_max, coverage)
-                        if isinstance(values, (list, tuple)) and len(values) >= 3 and values[2] is not None:
-                            intensity_min, intensity_max, coverage_pct = values[0], values[1], values[2]
-                            gs_text = f"{{{float(intensity_min):.0f}%-{float(intensity_max):.0f}%}} C:{float(coverage_pct):.0f}%"
-                        elif isinstance(values, (list, tuple)) and len(values) >= 2:
-                            intensity_pct = values[0]
-                            coverage_pct = values[1] if len(values) > 1 else None
-                            if coverage_pct is None:
-                                gs_text = f"{{{float(intensity_pct):.0f}%}} C:--%"
-                            else:
-                                gs_text = f"{{{float(intensity_pct):.0f}%}} C:{float(coverage_pct):.0f}%"
-                        else:
-                            gs_text = str(values)
-
-                        # Choose contrasting text color depending on box/background brightness
-                        # Determine current background color for this box. Prefer overlay_color if present.
-                        try:
-                            # default to medium dark if not determinable
-                            bg_qcolor = QtGui.QColor(40, 40, 40)
-                            # Try to infer from previously-drawn overlay_color (if any)
-                            if box_state and 'overlay_color' in locals() and overlay_color is not None:
-                                # overlay_color is a QtGui.QColor
-                                bg_qcolor = overlay_color
-                            else:
-                                # Attempt to pick based on label/filled color heuristics (reuse rect fill colors)
-                                # If the rect was filled with bright colors earlier (yellow/cyan/light gray), pick black
-                                # We approximate by checking the 'label' variable where available
-                                if 'label' in locals() and label in {"Y", "G", "P", "GR", "T"}:
-                                    # For yellow or light fills, use black
-                                    if label in {"Y", "G"}:
-                                        bg_qcolor = QtGui.QColor(255, 255, 0)
-                                    elif label == "P":
-                                        bg_qcolor = QtGui.QColor(200, 0, 200)
-                                    else:
-                                        bg_qcolor = QtGui.QColor(220, 220, 220)
-
-                            r = bg_qcolor.red(); g = bg_qcolor.green(); b = bg_qcolor.blue()
-                            luminance = 0.299 * r + 0.587 * g + 0.114 * b
-                            text_color = QtGui.QColor(0, 0, 0) if luminance > 160 else QtGui.QColor(255, 255, 255)
-                        except Exception:
-                            text_color = QtGui.QColor(255, 255, 255)
-
-                        # Set up font for greyscale text (smaller than color labels)
-                        gs_font = painter.font()
-                        gs_font.setPointSize(max(6, int(self.cell_size * 0.25)))
-                        gs_font.setBold(False)
-                        painter.setFont(gs_font)
-                        painter.setPen(QtGui.QPen(text_color, 1))
-
-                        # Draw text centered in the box
-                        text_rect = QtCore.QRect(int(x) + 2, int(y) + 2, self.cell_size - 4, self.cell_size - 4)
-                        painter.drawText(text_rect, QtCore.Qt.AlignCenter, gs_text)
-
-                        # Reset font back to label font and pen
-                        painter.setFont(label_font)
-                        painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0), 1))
-                    except Exception:
-                        logging.debug("Failed to draw greyscale text for cell (%d,%d)", col_idx, row_idx)
-                
         if green_count > 0 or yellow_count > 0 or purple_count > 0:
-            logging.debug(f"ðŸŸ¢ {green_count} green | ðŸŸ¡ {yellow_count} yellow | ðŸŸ£ {purple_count} purple cells")
+            logging.debug(f"🟢 {green_count} green | 🟡 {yellow_count} yellow | 🟣 {purple_count} purple cells")
 
     def _pixel_to_cell(self, pixel_x: int, pixel_y: int) -> tuple:
         """Convert pixel coordinates to grid cell coordinates (col, row)."""
@@ -923,7 +732,7 @@ class CMAPCanvas(QtWidgets.QWidget):
             col, row = self._pixel_to_cell(event.x(), event.y())
             if col is not None and row is not None:
                 status_msg = f"X={col}, Y={row}"
-                logging.info(f"ðŸ–±ï¸ Clicked: {status_msg}")
+                logging.info(f"🖱️ Clicked: {status_msg}")
                 
                 # Update window title or status bar
                 parent_window = self.parent()
@@ -968,139 +777,6 @@ class CMAPCanvas(QtWidgets.QWidget):
 
 
 # ===== CUSTOM RANGE SLIDER WIDGET =====
-class SingleThresholdSlider(QtWidgets.QWidget):
-    """Custom single-handle slider for greyscale coverage threshold (0-100 range).
-    
-    Emits a single value and changes color:
-    - Blue if value is below threshold (bad coverage)
-    - Green if value is above threshold (good coverage)
-    """
-    valueChanged = QtCore.pyqtSignal(int)  # Emits single value
-    
-    def __init__(self, threshold=50, parent=None):
-        super().__init__(parent)
-        self.value = 50
-        self.threshold = threshold  # Value above which handle is green
-        self.handle_rect = None
-        self.dragging = False
-        self._track_margin = 30
-        self._handle_pick_radius = 12
-        self.setMinimumHeight(24)
-        self.setMouseTracking(True)
-        self.setFocusPolicy(QtCore.Qt.StrongFocus)
-        self.setStyleSheet("background: transparent;")
-
-    def _track_rect(self):
-        track_height = 5
-        track_y = (self.height() - track_height) // 2
-        return QtCore.QRect(self._track_margin, track_y, max(1, self.width() - (self._track_margin * 2)), track_height)
-
-    def _value_to_x(self, value):
-        tr = self._track_rect()
-        effective_width = max(1, tr.width() - 1)
-        return tr.left() + (float(value) / 100.0) * effective_width
-
-    def _x_to_value(self, x):
-        tr = self._track_rect()
-        right_inclusive = tr.left() + max(1, tr.width() - 1)
-        clamped_x = max(tr.left(), min(int(x), right_inclusive))
-        ratio = (clamped_x - tr.left()) / max(1, (tr.width() - 1))
-        return int(round(ratio * 100))
-
-    def _set_cursor_for_pos(self, pos):
-        handle_x = self._value_to_x(self.value)
-        x = pos.x()
-        if abs(x - handle_x) <= self._handle_pick_radius:
-            self.setCursor(QtCore.Qt.SizeHorCursor)
-        else:
-            self.unsetCursor()
-        
-    def mousePressEvent(self, event):
-        """Detect handle click or jump to clicked position."""
-        if event.button() != QtCore.Qt.LeftButton:
-            return
-
-        handle_x = self._value_to_x(self.value)
-        click_x = event.pos().x()
-
-        if self.handle_rect and self.handle_rect.contains(event.pos()):
-            self.dragging = True
-        elif abs(click_x - handle_x) <= self._handle_pick_radius:
-            self.dragging = True
-        else:
-            # Jump to clicked position
-            self.value = self._x_to_value(click_x)
-            self.valueChanged.emit(self.value)
-            self.dragging = True
-            self.update()
-
-        if self.dragging:
-            self.setCursor(QtCore.Qt.SizeHorCursor)
-            
-    def mouseMoveEvent(self, event):
-        """Drag handle and update value."""
-        if not self.dragging:
-            self._set_cursor_for_pos(event.pos())
-            return
-
-        self.value = max(0, min(100, self._x_to_value(event.x())))
-        self.valueChanged.emit(self.value)
-        self.update()
-        
-    def mouseReleaseEvent(self, event):
-        """Stop dragging."""
-        self.dragging = False
-        self._set_cursor_for_pos(event.pos())
-
-    def leaveEvent(self, event):
-        self.unsetCursor()
-        super().leaveEvent(event)
-        
-    def paintEvent(self, event):
-        """Draw single-handle slider with color-coded handle."""
-        painter = QtGui.QPainter(self)
-        painter.setRenderHint(QtGui.QPainter.Antialiasing)
-        
-        # Draw track background (gradient)
-        track_rect = self._track_rect()
-        track_y = track_rect.y()
-        track_height = track_rect.height()
-        
-        gradient = QtGui.QLinearGradient(track_rect.left(), 0, track_rect.right(), 0)
-        gradient.setColorAt(0, QtGui.QColor("#ffffff"))  # White
-        gradient.setColorAt(1, QtGui.QColor("#000000"))  # Black
-        painter.fillRect(track_rect, gradient)
-        painter.drawRect(track_rect)
-        
-        # Determine handle color based on threshold
-        handle_x = self._value_to_x(self.value)
-        if self.value >= self.threshold:
-            handle_color = QtGui.QColor("#4CAF50")  # Green for good coverage
-            border_color = QtGui.QColor("#388E3C")
-        else:
-            handle_color = QtGui.QColor("#2196F3")  # Blue for poor coverage
-            border_color = QtGui.QColor("#1976D2")
-        
-        # Draw handle
-        handle_size = 12
-        self.handle_rect = QtCore.QRect(int(handle_x - handle_size // 2), track_y - 4, handle_size, track_height + 8)
-        painter.fillRect(self.handle_rect, handle_color)
-        painter.setPen(QtGui.QPen(border_color, 2))
-        painter.drawRect(self.handle_rect)
-        
-        painter.end()
-        
-    def set_value(self, val):
-        """Set slider value programmatically."""
-        self.value = max(0, min(100, val))
-        self.update()
-
-    def set_threshold(self, threshold):
-        """Set the threshold value for color change."""
-        self.threshold = max(0, min(100, threshold))
-        self.update()
-
-
 class DualRangeSlider(QtWidgets.QWidget):
     """Custom dual-handle range slider for 0-100 range."""
     rangeChanged = QtCore.pyqtSignal(int, int)  # Emits min, max values
@@ -1129,15 +805,12 @@ class DualRangeSlider(QtWidgets.QWidget):
 
     def _value_to_x(self, value):
         tr = self._track_rect()
-        # Use width-1 so value=100 maps to the right-most pixel inside the track
-        effective_width = max(1, tr.width() - 1)
-        return tr.left() + (float(value) / 100.0) * effective_width
+        return tr.left() + (float(value) / 100.0) * tr.width()
 
     def _x_to_value(self, x):
         tr = self._track_rect()
-        right_inclusive = tr.left() + max(1, tr.width() - 1)
-        clamped_x = max(tr.left(), min(int(x), right_inclusive))
-        ratio = (clamped_x - tr.left()) / max(1, (tr.width() - 1))
+        clamped_x = max(tr.left(), min(int(x), tr.right()))
+        ratio = (clamped_x - tr.left()) / max(1, tr.width())
         return int(round(ratio * 100))
 
     def _set_cursor_for_pos(self, pos):
@@ -1249,22 +922,23 @@ class DualRangeSlider(QtWidgets.QWidget):
         painter.fillRect(track_rect, gradient)
         painter.drawRect(track_rect)
         
-        # Draw active range (use conversion helpers to avoid off-by-one mismatch)
-        min_x = self._value_to_x(self.min_value)
-        max_x = self._value_to_x(self.max_value)
-        active_rect = QtCore.QRect(int(min_x), track_y, max(1, int(max_x - min_x)), track_height)
+        # Draw active range
+        track_width = track_rect.width()
+        min_x = track_rect.left() + (self.min_value / 100.0) * track_width
+        max_x = track_rect.left() + (self.max_value / 100.0) * track_width
+        active_rect = QtCore.QRect(int(min_x), track_y, int(max_x - min_x), track_height)
         painter.fillRect(active_rect, QtGui.QColor("#2196F3"))  # Blue highlight
         
         # Draw min handle
         handle_size = 12
-        min_x_center = min_x
+        min_x_center = track_rect.left() + (self.min_value / 100.0) * track_width
         self.min_handle_rect = QtCore.QRect(int(min_x_center - handle_size // 2), track_y - 4, handle_size, track_height + 8)
         painter.fillRect(self.min_handle_rect, QtGui.QColor("#2196F3"))
         painter.setPen(QtGui.QPen(QtGui.QColor("#1976D2"), 2))
         painter.drawRect(self.min_handle_rect)
         
         # Draw max handle
-        max_x_center = max_x
+        max_x_center = track_rect.left() + (self.max_value / 100.0) * track_width
         self.max_handle_rect = QtCore.QRect(int(max_x_center - handle_size // 2), track_y - 4, handle_size, track_height + 8)
         painter.fillRect(self.max_handle_rect, QtGui.QColor("#2196F3"))
         painter.setPen(QtGui.QPen(QtGui.QColor("#1976D2"), 2))
@@ -1475,7 +1149,7 @@ class RangeSlider(QtWidgets.QWidget):
 class ToggleSwitch(QtWidgets.QCheckBox):
     """A simple grey toggle switch with white sliding knob.
 
-    No text insideâ€”labels are placed externally in the layout.
+    No text inside—labels are placed externally in the layout.
     """
     def __init__(self, parent=None, width=56, height=28):
         super().__init__(parent)
@@ -1535,7 +1209,7 @@ def _default_config_for(tink_id: str) -> dict:
         # GLOBAL CONFIG (shared by all inspection modes)
         # ============================================================================
         "tink_id": tink_id,
-        "current_inspection_mode": "Die Count",  # Default inspection mode: "IDI" or "Die Count"
+        "current_inspection_mode": "IDI",  # Default inspection mode: "IDI" or "Die Count"
         "paths": {
             "root_data_dir": UNC_ROOT,
             "tink_dir": os.path.join(UNC_ROOT, "{tink_id}"),
@@ -1555,11 +1229,12 @@ def _default_config_for(tink_id: str) -> dict:
         },
         # Control map source/output settings for IDC cmap regeneration
         "control_map": {
-            "ori_cmap": r"\\myse01ws2016\Setup_CM",
-            "new_cmap": r"\\myse01ws2016\Setup_CM"
+            "ori_cmap": r"C:\\Syad\\Setup__CM",
+            "new_cmap": r"C:\\Users\\zbtc3y\\OneDrive - onsemi\\Desktop\\Generated_Setup__CM"
         },
         "logging": {"level": "INFO"},
         "camera_by_mode": {
+            "IDI": {"index": 0, "width": 854, "height": 480, "fps": 0, "backend": "opencv"},
             "Die Count": {"index": 0, "width": 854, "height": 480, "fps": 0, "backend": "opencv"}
         },
         "mapper": {"title_re": r"Mapper.NET.*", "dialog_re": r"Prober.*"},
@@ -1644,7 +1319,7 @@ def _default_config_for(tink_id: str) -> dict:
                 "greyscale_intensity_min_pct": 70,
                 "greyscale_intensity_max_pct": 100,
                 "greyscale_coverage_fail_min_pct": 0.0,
-                "greyscale_coverage_fail_max_pct": 50.0,
+                "greyscale_coverage_fail_max_pct": 3.0,
                 "enable_greyscale_detection": True,
                 "missing_detection_response_delay_sec": 0.1,
                 "inference_detection_response_delay_sec": 0.1,
@@ -1674,10 +1349,10 @@ def _default_config_for(tink_id: str) -> dict:
                 # Mirror greyscale defaults for die-count mode so UI/config behaves consistently
                 "greyscale_intensity_min_pct": 70,
                 "greyscale_intensity_max_pct": 100,
-                "greyscale_coverage_fail_min_pct": 0.0,
+                "greyscale_coverage_fail_min_pct": 50.0,
                 "greyscale_coverage_fail_max_pct": 50.0,
                 "enable_greyscale_detection": True,
-                "missing_detection_response_delay_sec": 0.1,
+                "missing_detection_response_delay_sec": 3.0,
                 # Ref1 label margin as percentage of box height (0-100)
                 "ref1_label_margin_pct": 10.0
             },
@@ -1818,14 +1493,14 @@ _die_det_cfg = (config.get("DIE_COUNT_MODE") or {}).get("detection", {}) if isin
 GREYSCALE_INTENSITY_MIN_DEFAULT = 60  # Neutral midpoint, not IDI-biased
 GREYSCALE_INTENSITY_MAX_DEFAULT = 100  # Safe upper bound for both modes
 GREYSCALE_COVERAGE_FAIL_MIN_DEFAULT = 0.0  # Neutral zero
-GREYSCALE_COVERAGE_FAIL_MAX_DEFAULT = 50.0  # Default coverage threshold
-GREYSCALE_COVERAGE_DEFAULT = 50.0  # Consistent with default coverage threshold
+GREYSCALE_COVERAGE_FAIL_MAX_DEFAULT = 3.0  # Neutral middle-ground
+GREYSCALE_COVERAGE_DEFAULT = 3.0  # Consistent with fail threshold
 
 # Missing detection delays: mode-specific defaults from config (editable after compile via config.json)
-MISSING_DETECTION_RESPONSE_DELAY_IDI = float(_idi_det_cfg.get("missing_detection_response_delay_sec", 0.1))
-MISSING_DETECTION_RESPONSE_DELAY_DIE_COUNT = float(_die_det_cfg.get("missing_detection_response_delay_sec", 0.1))
+MISSING_DETECTION_RESPONSE_DELAY_IDI = float(_idi_det_cfg.get("missing_detection_response_delay_sec", 0.2))
+MISSING_DETECTION_RESPONSE_DELAY_DIE_COUNT = float(_die_det_cfg.get("missing_detection_response_delay_sec", 0.2))
 # NOTE: INFERENCE_DETECTION_RESPONSE_DELAY is IDI-only; don't read globally for Die Count contamination
-INFERENCE_DETECTION_RESPONSE_DELAY = float(_idi_det_cfg.get("inference_detection_response_delay_sec", 0.1))
+INFERENCE_DETECTION_RESPONSE_DELAY = float(_idi_det_cfg.get("inference_detection_response_delay_sec", 0.2))
 
 # Read UI detection controls from config
 _ui_det_cfg = config.get("detection_controls", {}) if isinstance(config.get("detection_controls"), dict) else {}
@@ -1871,22 +1546,19 @@ DATA_TINK_DIR = RESOLVED["tink_dir"]
 LOG_DIR = RESOLVED["logs_dir"]
 
 ALLOWED_LOG_TOKENS = [
-    "ðŸ“‹ Detection Controls State",
-    "[LOT_SUMMARY_API]",
+    "📋 Detection Controls State",
     "[COMMAND_RECEIVE]",
     "[COMMAND_RECEIVED]",
     "[RESPONSE_SENT]",
     "[RESPONSE_SENT_TO_MAPPER]",
     "[MODE_CHANGE]",
     "[THRESHOLD_UPDATE]",
-    "ðŸ”˜ Mode toggled",
-    "ðŸ”˜ Mode change confirmed"
+    "🔘 Mode toggled",
+    "🔘 Mode change confirmed"
 ]
 
 class AllowedConsoleFilter(logging.Filter):
     def filter(self, record):
-        if record.levelno >= logging.WARNING:
-            return True
         if record.levelno != logging.INFO:
             return False
         msg = record.getMessage()
@@ -1919,17 +1591,14 @@ root_logger.addHandler(file_handler)
 
 class DailyLogFilter(logging.Filter):
     def filter(self, record):
-        if record.levelno >= logging.WARNING:
-            return True
         if record.levelno != logging.INFO:
             return False
         msg = record.getMessage()
         allowed_tokens = [
-            "ðŸ”€ Startup inspection mode",
-            "[LOT_SUMMARY_API]",
+            "🔀 Startup inspection mode",
             "[MODE_STARTUP]",
             "[MODE_CHANGE]",
-            "ðŸ“‹ Detection Controls State",
+            "📋 Detection Controls State",
             "[THRESHOLD_UPDATE]",
             "[COMMAND_RECEIVE]",
             "[RESPONSE_SENT]",
@@ -1960,13 +1629,13 @@ try:
     from pywinauto.application import Application
 except ImportError:
     Application = None
-    logger.warning("pywinauto not installed. Mapper.NET automation may be limited. Install with: pip install pywinauto")
+    logger.warning("pywinauto not installed. Mapper.NET automation may be limited.")
 
 try:
     import pyautogui
 except (ImportError, ModuleNotFoundError):
     pyautogui = None
-    logger.warning("pyautogui not installed. Hotkey fallback may be unavailable. Install with: pip install pyautogui")
+    logger.warning("pyautogui not installed. Hotkey fallback may be unavailable.")
 
 try:
     logger.info(f"Python Version: {sys.version.split()[0]}")
@@ -1999,7 +1668,7 @@ def _is_app_or_mapper(fg_title: str) -> bool:
     if not fg_title:
         return False
     s = str(fg_title).strip()
-    if "Inking_Detection_System_" in s or "Die_Count_System_" in s:
+    if f"Inking_Detection_System_{TINK_ID}" in s:
         return True
     if "Live Stream Fullscreen" in s:
         return True
@@ -2010,56 +1679,26 @@ def _is_app_or_mapper(fg_title: str) -> bool:
     return False
 
 def start_instant_mapper_p():
-    # Require at least one method to send a key: either (pywinauto + keyboard) or pyautogui alone.
-    title_re = config.get("mapper", {}).get("title_re", None)
-    if not title_re:
-        logging.debug("start_instant_mapper_p: mapper title_re not configured")
+    if keyboard is None or Application is None:
+        logging.warning("⚠️ Keyboard or pywinauto not available.")
         return
 
-    if Application is None and pyautogui is None:
-        logging.warning("âš ï¸ Neither pywinauto nor pyautogui available; Mapper.NET automation disabled. Install with: pip install pywinauto pyautogui")
-        return
-
-    if keyboard is None and pyautogui is None:
-        logging.warning("âš ï¸ Neither keyboard nor pyautogui available; cannot send hotkeys. Install with: pip install keyboard pyautogui")
-        return
-
+    title_re = config["mapper"]["title_re"]
     last_p_time = 0
     P_COOLDOWN = 0.4
 
     def send_p_to_mapper_local():
-        # Preferred: use pywinauto to focus the Mapper window, then send with keyboard if available.
         try:
-            if Application is not None:
-                try:
-                    app = Application(backend="uia").connect(title_re=title_re, timeout=0.3)
-                    dlg = app.window(title_re=title_re)
-                    dlg.set_focus()
-                except Exception:
-                    # Focus failed, but we can still try to send keys via pyautogui or keyboard
-                    logging.debug("pywinauto: could not focus Mapper window; continuing to key send attempts")
-
-            # Send 'p' using the best available method
-            if keyboard is not None:
-                try:
-                    keyboard.send("p", do_press=True, do_release=True)
-                    logging.info("âš¡ Sent 'P' to Mapper.NET via keyboard module")
-                    return True
-                except Exception as e:
-                    logging.debug(f"keyboard.send failed: {e}")
-
-            if pyautogui is not None:
-                try:
-                    pyautogui.press('p')
-                    logging.info("âš¡ Sent 'P' to Mapper.NET via pyautogui")
-                    return True
-                except Exception as e:
-                    logging.debug(f"pyautogui.press failed: {e}")
-
-            logging.warning("âš ï¸ Failed to send 'P' to Mapper.NET: no working backend available")
-            return False
+            app = Application(backend="uia").connect(
+                title_re=title_re, timeout=0.3
+            )
+            dlg = app.window(title_re=title_re)
+            dlg.set_focus()
+            keyboard.send("p", do_press=True, do_release=True)
+            logging.info("⚡ Sent 'P' to Mapper.NET (hotkey)")
+            return True
         except Exception as e:
-            logging.warning(f"âš ï¸ Failed to send 'P' (hotkey): {e}")
+            logging.warning(f"⚠️ Failed to send 'P' (hotkey): {e}")
             return False
 
     def on_key_event(e):
@@ -2073,7 +1712,7 @@ def start_instant_mapper_p():
             if not isinstance(name, str) or name.lower() != "p":
                 return
         except Exception as _ex:
-            logging.debug(f"âš ï¸ Ignoring keyboard event (malformed): {_ex}")
+            logging.debug(f"⚠️ Ignoring keyboard event (malformed): {_ex}")
             return
 
         now = time.time()
@@ -2088,53 +1727,9 @@ def start_instant_mapper_p():
                 daemon=True
             ).start()
 
-    logging.info("ðŸŸ  Instant Mapper.NET listener active â€” press 'P'.")
+    logging.info("🟠 Instant Mapper.NET listener active — press 'P'.")
     keyboard.hook(on_key_event)
     keyboard.wait()
-
-
-def send_p_to_mapper() -> bool:
-    """Send a single 'p' keystroke to Mapper.NET using available backends.
-
-    Returns True on success, False otherwise.
-    """
-    title_re = config.get("mapper", {}).get("title_re", None)
-    if not title_re:
-        logging.debug("send_p_to_mapper: mapper title_re not configured")
-        return False
-
-    try:
-        if Application is not None:
-            try:
-                app = Application(backend="uia").connect(title_re=title_re, timeout=0.3)
-                dlg = app.window(title_re=title_re)
-                dlg.set_focus()
-            except Exception:
-                logging.debug("pywinauto: could not focus Mapper window; continuing to key send attempts")
-
-        # Try keyboard module first
-        if keyboard is not None:
-            try:
-                keyboard.send("p", do_press=True, do_release=True)
-                logging.info("âš¡ Sent 'P' to Mapper.NET via keyboard module")
-                return True
-            except Exception as e:
-                logging.debug(f"keyboard.send failed: {e}")
-
-        # Fallback to pyautogui
-        if pyautogui is not None:
-            try:
-                pyautogui.press('p')
-                logging.info("âš¡ Sent 'P' to Mapper.NET via pyautogui")
-                return True
-            except Exception as e:
-                logging.debug(f"pyautogui.press failed: {e}")
-
-        logging.warning("âš ï¸ Failed to send 'P' to Mapper.NET: no working backend available")
-        return False
-    except Exception as e:
-        logging.warning(f"âš ï¸ Failed to send 'P' (hotkey): {e}")
-        return False
 
 # Runtime listeners are started only when running as the main application.
 
@@ -2153,15 +1748,15 @@ class _HWNDLogCatcher(logging.Handler):
             if m:
                 try:
                     hwnd = int(m.group(1), 16)
-                    logging.debug(f"âœ… HWND initialized: 0x{hwnd:08X} ({hwnd})")
+                    logging.debug(f"✅ HWND initialized: 0x{hwnd:08X} ({hwnd})")
                 except ValueError:
-                    logging.warning("âš ï¸ Failed to convert HWND hex to int.")
+                    logging.warning("⚠️ Failed to convert HWND hex to int.")
             if p:
                 try:
                     parent_hwnd = int(p.group(1), 16)
-                    logging.info(f"â„¹ï¸ Parent HWND: 0x{parent_hwnd:08X} ({parent_hwnd})")
+                    logging.info(f"ℹ️ Parent HWND: 0x{parent_hwnd:08X} ({parent_hwnd})")
                 except ValueError:
-                    logging.warning("âš ï¸ Failed to convert Parent HWND hex to int.")
+                    logging.warning("⚠️ Failed to convert Parent HWND hex to int.")
 
 def _run_continue_and_capture_hwnd():
     catcher = _HWNDLogCatcher()
@@ -2180,9 +1775,9 @@ def click_button():
     _run_continue_and_capture_hwnd()
     if hwnd:
         SendMessageW(hwnd, BM_CLICK, 0, 0)
-        logging.debug(f"âœ… Clicked button on HWND=0x{hwnd:08X}")
+        logging.debug(f"✅ Clicked button on HWND=0x{hwnd:08X}")
     else:
-        logging.warning("âš ï¸ HWND not initialized yet.")
+        logging.warning("⚠️ HWND not initialized yet.")
 
 _LAST_ENTER_TS = 0
 _DEBOUNCE_MS = 250
@@ -2209,7 +1804,7 @@ def start_enter_listener():
             if not isinstance(name, str) or name.lower() not in ("enter", "return"):
                 return
         except Exception as _ex:
-            logging.debug(f"âš ï¸ Ignoring keyboard event (malformed): {_ex}")
+            logging.debug(f"⚠️ Ignoring keyboard event (malformed): {_ex}")
             return
 
         raw_fg = checkfront.get_foreground_window_info()
@@ -2218,7 +1813,7 @@ def start_enter_listener():
         if not _is_app_or_mapper(fg):
             return
 
-        logging.info("âœ… ENTER pressed")
+        logging.info("✅ ENTER pressed")
 
     
         click_button()
@@ -2508,11 +2103,12 @@ def detect_greyscale_missing_in_cells(
             matching_pixels = np.sum((roi >= min_pixel) & (roi <= max_pixel))
             coverage = (matching_pixels / roi_size) * 100.0
             
-            state = classify_greyscale_coverage_state(
-                coverage,
-                coverage_fail_min=coverage_fail_min,
-                coverage_fail_max=coverage_fail_max,
-            )
+            if coverage < coverage_fail_min:
+                state = 'ignored'
+            elif coverage <= coverage_fail_max:
+                state = 'missing'
+            else:
+                state = 'pass'
             results[idx] = (state, coverage)
     except Exception as e:
         logging.debug(f"Error in detect_greyscale_missing_in_cells: {e}")
@@ -2645,7 +2241,7 @@ def find_bad_inking_pairs(
     if detect_shape and bad_shape_enabled:
         if ignore_limit is not None and shape_count >= ignore_limit:
             logging.info(
-                "ðŸŸ¡ Shape violation ignored | mask=%s | shapes=%d >= ignore_limit=%d",
+                "🟡 Shape violation ignored | mask=%s | shapes=%d >= ignore_limit=%d",
                 mask, shape_count, ignore_limit
             )
         elif ref1_box:
@@ -2680,13 +2276,13 @@ def find_bad_inking_pairs(
         # Intersect/offset special handling (IDI mode special-case):
         # 
         # SCENARIO A: NO fully-contained ink dot inside Ref1
-        #   â†’ ANY intersecting outside ink dot is AUTO VIOLATION (ETX=5)
+        #   → ANY intersecting outside ink dot is AUTO VIOLATION (ETX=5)
         #
         # SCENARIO B: YES fully-contained ink dot inside Ref1
-        #   â†’ Compare intersecting outside ink dot (B) with largest inside ink dot (A)
-        #   â†’ Use "Contamination size (% of reference)" threshold:
-        #      - If Ink Dot B size â‰¥ threshold% of Ink Dot A size â†’ VIOLATION
-        #      - If Ink Dot B size < threshold% of Ink Dot A size â†’ ACCEPT (ignore)
+        #   → Compare intersecting outside ink dot (B) with largest inside ink dot (A)
+        #   → Use "Contamination size (% of reference)" threshold:
+        #      - If Ink Dot B size ≥ threshold% of Ink Dot A size → VIOLATION
+        #      - If Ink Dot B size < threshold% of Ink Dot A size → ACCEPT (ignore)
         #
         # "Contamination size (%)" is configurable (default 50%):
         # - 50% means: outside ink dot must be at least 50% of inside ink dot's size to be flagged as violation
@@ -2704,25 +2300,25 @@ def find_bad_inking_pairs(
         if reink_mode_active:
             if outside_intersecting and inside_ink_boxes:
                 logging.debug(
-                    "âœ… REINK intersect ignored: inside ink dot exists fully inside Ref1"
+                    "✅ REINK intersect ignored: inside ink dot exists fully inside Ref1"
                 )
             else:
                 for ink_box in outside_intersecting:
                     violations["intersect"].append((ink_box, ref1_box))
                     logging.debug(
-                        "ðŸš¨ REINK intersect violation: outside ink intersects Ref1 (threshold bypassed)"
+                        "🚨 REINK intersect violation: outside ink intersects Ref1 (threshold bypassed)"
                     )
             return violations
 
         if not inside_ink_boxes:
-            # SCENARIO A: No inside ink dot â†’ Any intersecting outside ink dot is AUTO VIOLATION
+            # SCENARIO A: No inside ink dot → Any intersecting outside ink dot is AUTO VIOLATION
             for ink_box in outside_intersecting:
                 violations["intersect"].append((ink_box, ref1_box))
                 logging.debug(
-                    "ðŸš¨ Intersect violation (SCENARIO A): Outside ink dot detected intersecting Ref1 with NO inside ink dot present"
+                    "🚨 Intersect violation (SCENARIO A): Outside ink dot detected intersecting Ref1 with NO inside ink dot present"
                 )
         else:
-            # SCENARIO B: Inside ink dot exists â†’ Compare sizes with contamination threshold
+            # SCENARIO B: Inside ink dot exists → Compare sizes with contamination threshold
             inside_max_area = max((box_area(b) for b in inside_ink_boxes), default=0.0)
             if inside_max_area <= 0:
                 # Fallback: treat all intersecting outside boxes as violations
@@ -2735,16 +2331,16 @@ def find_bad_inking_pairs(
                     contamination_pct = (outside_area / inside_max_area) * 100.0
                     
                     if contamination_pct >= contamination_threshold_pct:
-                        # Ink Dot B â‰¥ threshold% of Ink Dot A â†’ VIOLATION
+                        # Ink Dot B ≥ threshold% of Ink Dot A → VIOLATION
                         violations["intersect"].append((ink_box, ref1_box))
                         logging.debug(
-                            "ðŸš¨ Intersect violation (SCENARIO B): Outside ink dot (%.1f%% of inside) exceeds contamination threshold (%.1f%%)",
+                            "🚨 Intersect violation (SCENARIO B): Outside ink dot (%.1f%% of inside) exceeds contamination threshold (%.1f%%)",
                             contamination_pct, contamination_threshold_pct
                         )
                     else:
-                        # Ink Dot B < threshold% of Ink Dot A â†’ ACCEPT (ignore small contamination)
+                        # Ink Dot B < threshold% of Ink Dot A → ACCEPT (ignore small contamination)
                         logging.debug(
-                            "âœ… Small contamination ignored (%.1f%% < threshold %.1f%%)",
+                            "✅ Small contamination ignored (%.1f%% < threshold %.1f%%)",
                             contamination_pct, contamination_threshold_pct
                         )
 
@@ -3029,22 +2625,6 @@ class PartLotDialog(QtWidgets.QDialog):
 
         self.part_edit.returnPressed.connect(self.lot_edit.setFocus)
         self.lot_edit.returnPressed.connect(self._try_accept)
-        # If user types just 'p' in the Lot field and presses Enter, treat it as
-        # an explicit request to send the 'P' hotkey to Mapper.NET (same as
-        # pressing the physical 'P' key while app is focused).
-        def _lot_enter_handler():
-            txt = self.lot_edit.text().strip()
-            if txt.lower() == 'p' and self.ok_btn is not None and not self.ok_btn.isEnabled():
-                # Avoid conflicting with normal accept behavior; spawn sender thread
-                threading.Thread(target=send_p_to_mapper, daemon=True).start()
-                # Clear the field to avoid accidental accepts
-                self.lot_edit.clear()
-                return
-            # Otherwise, proceed with normal accept
-            self._try_accept()
-
-        self.lot_edit.returnPressed.disconnect()
-        self.lot_edit.returnPressed.connect(_lot_enter_handler)
 
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -3238,7 +2818,7 @@ class ImagePopup(QtWidgets.QDialog):
             if main:
                 main.detect_paused = True
                 main._show_continue_warning()
-                logging.info("ðŸŸ¥ Violation popup closed â€” waiting for CONTINUE")
+                logging.info("🟥 Violation popup closed — waiting for CONTINUE")
         except Exception as e:
             logging.exception("Popup close handling failed: %s", e)
 
@@ -3317,33 +2897,11 @@ class ReferenceDrawingDialog(QtWidgets.QDialog):
             # DIE COUNT mode: do not ask for visible-dice; drawing proceeds immediately
             self.ref_count_combo = None
 
-        # Always allow the user to choose how many reference boxes to draw
-        try:
-            lbl2 = QtWidgets.QLabel("Number of reference boxes:")
-            lbl2.setStyleSheet("font-size:10pt; color:#222;")
-            combo2 = QtWidgets.QComboBox()
-            combo2.addItems(["1", "2", "3"])
-            # Default: Die Count suggested 3, otherwise 1
-            try:
-                default_count = "3" if is_die_count_mode else "1"
-                combo2.setCurrentText(default_count)
-            except Exception:
-                pass
-            self.ref_count_combo = combo2
-
-            h2 = QtWidgets.QHBoxLayout()
-            h2.addWidget(lbl2)
-            h2.addWidget(combo2)
-            layout.addLayout(h2)
-        except Exception:
-            self.ref_count_combo = None
-
         layout.addSpacing(8)
         
         # Step 3: Buttons - Only OK button with instructions
-        ok_instr = QtWidgets.QLabel("Click OK to draw a blue ROI on the video, then draw boxes inside it.")
+        ok_instr = QtWidgets.QLabel("Click OK to start drawing.")
         ok_instr.setStyleSheet("font-size:10pt; color:#222;")
-        ok_instr.setWordWrap(True)
         layout.addWidget(ok_instr)
         
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok)
@@ -3375,7 +2933,7 @@ class ReferenceDrawingDialog(QtWidgets.QDialog):
     
     def on_accept(self):
         """Handle OK button click - close dialog and let user draw references."""
-        logging.debug("âœ… Reference drawing dialog shown - drawing is now ALLOWED")
+        logging.debug("✅ Reference drawing dialog shown - drawing is now ALLOWED")
         
         self._allow_close = True
         
@@ -3395,32 +2953,6 @@ class ReferenceDrawingDialog(QtWidgets.QDialog):
             except Exception:
                 pass
 
-            # Store user-selected reference count (1/2/3) if provided
-            try:
-                rc = getattr(self, 'ref_count_combo', None)
-                if rc is not None and self.main_window is not None:
-                    try:
-                        self.main_window._selected_ref_count = int(rc.currentText())
-                    except Exception:
-                        self.main_window._selected_ref_count = None
-                else:
-                    if not hasattr(self.main_window, '_selected_ref_count'):
-                        self.main_window._selected_ref_count = None
-            except Exception:
-                pass
-
-            # Log and print the user's selected reference count (1/2/3)
-            try:
-                sel_count = getattr(self.main_window, '_selected_ref_count', None)
-                if sel_count is None:
-                    logging.info("Reference boxes selection: None (no selection)")
-                    print("Reference boxes selection: None")
-                else:
-                    logging.info(f"Reference boxes selection: {sel_count}")
-                    print(f"Reference boxes selection: {sel_count}")
-            except Exception:
-                pass
-
             # No manual die-count selection; estimation will be performed at draw time
 
             # Update the status bar label for inkdot result (thread-safe)
@@ -3437,35 +2969,21 @@ class ReferenceDrawingDialog(QtWidgets.QDialog):
             except Exception:
                 pass
 
-            self.main_window._ref_dialog_shown = False
-            self.main_window._begin_roi_selection()
-            # Ensure the current frame remains visible while the ROI is being drawn.
-            try:
-                frame = getattr(self.main_window, '_last_display_frame', None)
-                if frame is not None:
-                    try:
-                        QtCore.QTimer.singleShot(0, lambda: self.main_window._show_frame(frame))
-                    except Exception:
-                        try:
-                            self.main_window._show_frame(frame)
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+            self.main_window._ref_dialog_shown = True
         
         # Trigger model loading after reference is drawn
         try:
             if hasattr(self.main_window, '_load_model'):
-                logging.info("ðŸ”„ Reference drawn - triggering model load...")
+                logging.info("🔄 Reference drawn - triggering model load...")
                 try:
                     QtCore.QTimer.singleShot(100, self.main_window._load_model)
                 except Exception:
                     try:
-                        QtCore.QTimer.singleShot(0, self.main_window._load_model)
+                        QtCore.QMetaObject.invokeMethod(self.main_window, "_load_model", QtCore.Qt.QueuedConnection)
                     except Exception:
                         self.main_window._load_model()
         except Exception as e:
-            logging.warning(f"âš ï¸ Could not trigger model load after ref dialog: {e}")
+            logging.warning(f"⚠️ Could not trigger model load after ref dialog: {e}")
         
         # Properly close and destroy the dialog
         # Restore main window ESC shortcut if we disabled it
@@ -3486,7 +3004,7 @@ class ReferenceDrawingDialog(QtWidgets.QDialog):
     def closeEvent(self, event):
         """Handle close event - only allow closing after OK is clicked."""
         if not getattr(self, '_allow_close', False):
-            logging.warning("âš ï¸ Reference drawing dialog close blocked - OK required")
+            logging.warning("⚠️ Reference drawing dialog close blocked - OK required")
             event.ignore()
             return
 
@@ -3506,14 +3024,14 @@ class ReferenceDrawingDialog(QtWidgets.QDialog):
     def reject(self):
         """Override reject to disable Escape and close shortcuts."""
         if not getattr(self, '_allow_close', False):
-            logging.warning("âš ï¸ Reference drawing dialog reject blocked - OK required")
+            logging.warning("⚠️ Reference drawing dialog reject blocked - OK required")
             return
         super().reject()
 
     def keyPressEvent(self, event):
         """Disable Escape key from closing the dialog until OK is pressed."""
         if event.key() == QtCore.Qt.Key_Escape and not getattr(self, '_allow_close', False):
-            logging.warning("âš ï¸ Escape press ignored on reference dialog until OK")
+            logging.warning("⚠️ Escape press ignored on reference dialog until OK")
             event.accept()
             return
         super().keyPressEvent(event)
@@ -3576,7 +3094,7 @@ class ConnectionServer:
         self.running = True
         self.thread = threading.Thread(target=self._run_server, daemon=True)
         self.thread.start()
-        logging.debug(f"âœ… Connection Server started on {self.host}:{self.port}")
+        logging.debug(f"✅ Connection Server started on {self.host}:{self.port}")
     
     def stop(self):
         """Stop the server."""
@@ -3586,7 +3104,7 @@ class ConnectionServer:
                 self.server_socket.close()
             except Exception:
                 pass
-        logging.info("ðŸ›‘ Connection Server stopped")
+        logging.info("🛑 Connection Server stopped")
     
     def _get_command_format(self) -> dict:
         network_cfg = self.config.get("network", {}) if isinstance(self.config.get("network", {}), dict) else {}
@@ -3667,7 +3185,7 @@ class ConnectionServer:
         if is_etx_code_enabled(self.config, 'INSP_TEST', 'model_unloaded'):
             if self.main_window and getattr(self.main_window, 'detector', None) is None:
                 etx_code = get_etx_code(self.config, 'INSP_TEST', 'model_unloaded')
-                logging.warning(f"âš ï¸ ETX={etx_code}: Model suddenly unloaded")
+                logging.warning(f"⚠️ ETX={etx_code}: Model suddenly unloaded")
                 return etx_code
         
         # Check last blur score (ONLY if ETX is enabled in config)
@@ -3678,7 +3196,7 @@ class ConnectionServer:
                 if blur_var is not None and blur_var < threshold:
                     etx_code = get_etx_code(self.config, 'INSP_TEST', 'blurry_image')
                     logging.warning(
-                        f"âš ï¸ ETX={etx_code}: Blurry image (variance={blur_var:.2f} < {threshold:.2f})"
+                        f"⚠️ ETX={etx_code}: Blurry image (variance={blur_var:.2f} < {threshold:.2f})"
                     )
                     return etx_code
         
@@ -3708,7 +3226,7 @@ class ConnectionServer:
                 if blur_var is not None and blur_var < threshold:
                     etx_code = get_etx_code(self.config, 'START_WAFER', 'blurry_image')
                     logging.warning(
-                        f"âš ï¸ ETX={etx_code}: Blurry image (variance={blur_var:.2f} < {threshold:.2f})"
+                        f"⚠️ ETX={etx_code}: Blurry image (variance={blur_var:.2f} < {threshold:.2f})"
                     )
                     return etx_code
         
@@ -3718,12 +3236,12 @@ class ConnectionServer:
                 ref1_drawn = getattr(self.main_window, '_saved_ref_box1', None) is not None
                 if not ref1_drawn:
                     etx_code = get_etx_code(self.config, 'START_WAFER', 'refs_not_drawn')
-                    logging.warning(f"âš ï¸ ETX={etx_code}: Reference not drawn (Ref1={ref1_drawn})")
+                    logging.warning(f"⚠️ ETX={etx_code}: Reference not drawn (Ref1={ref1_drawn})")
                     return etx_code
         
         # Everything OK
         etx_code = get_etx_code(self.config, 'START_WAFER', 'success')
-        logging.debug(f"âœ… ETX={etx_code}: START_WAFER system ready (model loaded, ref1 drawn, blur OK)")
+        logging.debug(f"✅ ETX={etx_code}: START_WAFER system ready (model loaded, ref1 drawn, blur OK)")
         return etx_code
     
     def _check_etx_for_start_wafer_after_model_load(self) -> int:
@@ -3746,7 +3264,7 @@ class ConnectionServer:
         if is_etx_code_enabled(self.config, 'START_WAFER', 'model_unloaded'):
             if self.main_window and getattr(self.main_window, 'detector', None) is None:
                 etx_code = get_etx_code(self.config, 'START_WAFER', 'model_unloaded')
-                logging.warning(f"âš ï¸ ETX={etx_code}: Model suddenly unloaded after loading")
+                logging.warning(f"⚠️ ETX={etx_code}: Model suddenly unloaded after loading")
                 return etx_code
         
         # Check last blur score (ONLY if ETX is enabled in config)
@@ -3757,7 +3275,7 @@ class ConnectionServer:
                 if blur_var is not None and blur_var < threshold:
                     etx_code = get_etx_code(self.config, 'START_WAFER', 'blurry_image')
                     logging.warning(
-                        f"âš ï¸ ETX={etx_code}: Blurry image (variance={blur_var:.2f} < {threshold:.2f})"
+                        f"⚠️ ETX={etx_code}: Blurry image (variance={blur_var:.2f} < {threshold:.2f})"
                     )
                     return etx_code
         
@@ -3767,11 +3285,11 @@ class ConnectionServer:
                 ref1_drawn = getattr(self.main_window, '_saved_ref_box1', None) is not None
                 if not ref1_drawn:
                     etx_code = get_etx_code(self.config, 'START_WAFER', 'refs_not_drawn')
-                    logging.warning(f"âš ï¸ ETX={etx_code}: Reference not drawn after model load (Ref1={ref1_drawn})")
+                    logging.warning(f"⚠️ ETX={etx_code}: Reference not drawn after model load (Ref1={ref1_drawn})")
                     return etx_code
         
         etx_code = get_etx_code(self.config, 'START_WAFER', 'success')
-        logging.debug(f"âœ… ETX={etx_code}: START_WAFER ready after model load - all conditions satisfied")
+        logging.debug(f"✅ ETX={etx_code}: START_WAFER ready after model load - all conditions satisfied")
         return etx_code
     
     def _check_etx_value_for_ref_box(self) -> int:
@@ -3790,7 +3308,7 @@ class ConnectionServer:
         # Check if detector is loaded
         if self.detector is None:
             etx_code = get_etx_code(self.config, 'START_WAFER', 'model_unloaded')
-            logging.warning(f"âš ï¸ ETX={etx_code}: Model not loaded after reference box drawing")
+            logging.warning(f"⚠️ ETX={etx_code}: Model not loaded after reference box drawing")
             return etx_code
         
         # Check last blur score (if available)
@@ -3800,13 +3318,13 @@ class ConnectionServer:
             if blur_var is not None and blur_var < threshold:
                 etx_code = get_etx_code(self.config, 'START_WAFER', 'blurry_image')
                 logging.warning(
-                    f"âš ï¸ ETX={etx_code}: Blurry image at reference drawing (variance={blur_var:.2f} < {threshold:.2f})"
+                    f"⚠️ ETX={etx_code}: Blurry image at reference drawing (variance={blur_var:.2f} < {threshold:.2f})"
                 )
                 return etx_code
         
         # Everything OK
         etx_code = get_etx_code(self.config, 'START_WAFER', 'success')
-        logging.debug(f"âœ… ETX={etx_code}: Reference box drawing completed, system ready")
+        logging.debug(f"✅ ETX={etx_code}: Reference box drawing completed, system ready")
         return etx_code
     
     def _process_start_lot(self, parsed_cmd: dict) -> tuple:
@@ -3827,8 +3345,6 @@ class ConnectionServer:
         is_valid, error_code, response, status_msg, etx_code = handler.process_command(raw_command, blur_variance=blur_variance)
         
         if not is_valid:
-            if status_msg == getattr(StartLotCommand, 'CMAP_SUFFIX_ERROR_MESSAGE', None) and self.main_window:
-                self.main_window.signal_show_start_lot_map_error.emit(status_msg)
             return False, response, None, None, None, etx_code
         
         # Extract validated fields - CMAP_NAME is the primary field name in START_LOT command
@@ -3839,129 +3355,14 @@ class ConnectionServer:
         device_name = parsed_cmd.get('DEVICE_NAME', '').strip()
         lot_name = parsed_cmd.get('LOT_NAME', '').strip()
         
-        logging.debug(f"ðŸ“‹ START_LOT Fields: CMAP_NAME='{control_map_name}', DEVICE_NAME='{device_name}', LOT_NAME='{lot_name}'")
+        logging.debug(f"📋 START_LOT Fields: CMAP_NAME='{control_map_name}', DEVICE_NAME='{device_name}', LOT_NAME='{lot_name}'")
         
         return True, response, control_map_name, device_name, lot_name, etx_code
     
-    def _resolve_wafer_folder_path(self, wafer_id: str):
-        """Resolve the target folder for a wafer under the current lot/control map/device."""
-        if not wafer_id:
-            return None
-
-        try:
-            control_map_name = None
-            device_name = None
-            lot_name = None
-
-            if self.main_window:
-                control_map_name = getattr(self.main_window, '_wafer_control_map_name', None)
-                device_name = getattr(self.main_window, '_wafer_device_name', None)
-                lot_name = getattr(self.main_window, '_wafer_lot_name', None)
-
-            if not control_map_name:
-                control_map_name = getattr(self, '_current_control_map_name', None)
-            if not device_name:
-                device_name = getattr(self, '_wafer_device_name', None)
-            if not lot_name:
-                lot_name = getattr(self, '_wafer_lot_name', None)
-
-            if not control_map_name or not device_name or not lot_name:
-                return None
-
-            control_map_name = str(control_map_name).strip()
-            if control_map_name.startswith("FET_"):
-                control_map_name = control_map_name[4:]
-
-            base_root = None
-            if isinstance(RESOLVED, dict):
-                base_root = RESOLVED.get('tink_dir')
-            if not base_root:
-                return None
-
-            return os.path.join(base_root, control_map_name, device_name, lot_name, str(wafer_id))
-        except Exception:
-            logging.exception("Failed to resolve wafer folder path")
-            return None
-
-    def _delete_existing_wafer_folder_if_present(self, wafer_id: str) -> bool:
-        """Delete an existing folder for the same wafer before allowing START_WAFER to succeed.
-
-        Uses a guarded recursive delete so stale session folders are removed reliably even when
-        files are partially locked or the tree is nested and not yet fully closed.
-        """
-        target_path = self._resolve_wafer_folder_path(wafer_id)
-        if not target_path or not os.path.exists(target_path):
-            return False
-
-        try:
-            def _report_delete_progress(message: str, percent: int):
-                if not self.main_window:
-                    return
-                try:
-                    QtCore.QMetaObject.invokeMethod(
-                        self.main_window,
-                        'show_stale_wafer_delete_loading',
-                        QtCore.Qt.QueuedConnection,
-                        QtCore.Q_ARG(str, message),
-                        QtCore.Q_ARG(int, int(percent))
-                    )
-                except Exception:
-                    pass
-
-            _report_delete_progress(f"Deleting stale wafer folder {wafer_id}... 0%", 0)
-
-            try:
-                if os.path.isdir(target_path):
-                    shutil.rmtree(target_path, ignore_errors=True)
-            except Exception:
-                logging.warning(f"âš ï¸ Recursive delete failed for stale wafer folder {target_path}; retrying with manual cleanup", exc_info=True)
-                try:
-                    for root, dirs, files in os.walk(target_path, topdown=False):
-                        for name in files:
-                            file_path = os.path.join(root, name)
-                            try:
-                                if os.path.exists(file_path):
-                                    os.remove(file_path)
-                            except Exception:
-                                logging.warning(f"âš ï¸ Failed to remove stale file during START_WAFER cleanup: {file_path}")
-                        for name in dirs:
-                            dir_path = os.path.join(root, name)
-                            try:
-                                if os.path.isdir(dir_path):
-                                    os.rmdir(dir_path)
-                            except Exception:
-                                logging.warning(f"âš ï¸ Failed to remove stale directory during START_WAFER cleanup: {dir_path}")
-                    if os.path.isdir(target_path):
-                        os.rmdir(target_path)
-                except Exception:
-                    logging.warning(f"âš ï¸ Manual cleanup also failed for stale wafer folder {target_path}", exc_info=True)
-                    return False
-
-            _report_delete_progress(f"Deleting stale wafer folder {wafer_id}... 100%", 100)
-            try:
-                QtCore.QMetaObject.invokeMethod(
-                    self.main_window,
-                    'hide_stale_wafer_delete_loading',
-                    QtCore.Qt.QueuedConnection
-                )
-            except Exception:
-                pass
-            logging.info(f"ðŸ—‘ï¸ Removed stale wafer folder before START_WAFER response: {target_path}")
-            return True
-        except Exception:
-            logging.exception(f"âš ï¸ Failed to remove stale wafer folder before START_WAFER response: {target_path}")
-            try:
-                if self.main_window:
-                    QtCore.QMetaObject.invokeMethod(self.main_window, 'hide_stale_wafer_delete_loading', QtCore.Qt.QueuedConnection)
-            except Exception:
-                pass
-            return False
-
     def _process_start_wafer(self, parsed_cmd: dict) -> tuple:
         """Process START_WAFER command and return (is_valid, response, wafer_id).
         
-        If a matching wafer folder already exists, remove it before the ACK is returned so
-        the new wafer session starts from a clean state.
+        Shows inspection mode dialog to let user choose between IDI and Die Count modes.
         """
         # Validate WAFER_ID
         wafer_id = parsed_cmd.get('WAFER_ID', '').strip()
@@ -3970,47 +3371,7 @@ class ConnectionServer:
             ecd = 1
             response = self._build_response(parsed_cmd, 'START_WAFER', ecd)
             return False, response, None
-
-        # Remove stale folder for the same wafer before responding to START_WAFER.
-        try:
-            self._delete_existing_wafer_folder_if_present(wafer_id)
-        except Exception:
-            logging.exception(f"âš ï¸ Failed during stale wafer cleanup for wafer {wafer_id}")
-
-        # Generate the shared Active Die Location report once, then copy it into each wafer folder.
-        try:
-            wafer_folder = self._resolve_wafer_folder_path(wafer_id)
-            if wafer_folder:
-                os.makedirs(wafer_folder, exist_ok=True)
-                import inkdot_distance_handler
-                report_handler = inkdot_distance_handler.EndLotCommand(config=self.config, main_window=self.main_window)
-                wafer_report = os.path.join(wafer_folder, 'wafer_t_locations.txt')
-                cache_folder = report_handler._resolve_control_map_report_folder()
-                cache_report = os.path.join(cache_folder, 'wafer_t_locations.txt') if cache_folder else None
-                if cache_report and not os.path.isfile(cache_report):
-                    cmap_path = report_handler._resolve_original_cmap_path(wafer_folder)
-                    if cmap_path and os.path.isfile(cmap_path):
-                        locations = report_handler._extract_t_locations_from_cmap(cmap_path)
-                        report_handler._write_t_locations_report(
-                            wafer_folder=wafer_folder,
-                            cmap_path=cmap_path,
-                            locations=locations,
-                            control_map_folder=cache_folder,
-                        )
-                        logging.info(
-                            "[START_WAFER] Generated shared Active Die Location report from original CMAP %s: %s (%d locations)",
-                            cmap_path,
-                            cache_report,
-                            len(locations),
-                        )
-                if cache_report and os.path.isfile(cache_report):
-                    shutil.copy2(cache_report, wafer_report)
-                    logging.info("[START_WAFER] Copied shared Active Die Location report to wafer folder: %s", wafer_report)
-                else:
-                    logging.warning("[START_WAFER] Active Die Location report unavailable; wafer report was not copied")
-        except Exception:
-            logging.exception("[START_WAFER] Failed to prepare wafer_t_locations.txt")
-
+        
         # Show wafer ID in top bar (use thread-safe MainWindow slot)
         if self.main_window:
             try:
@@ -4020,12 +3381,35 @@ class ConnectionServer:
                     QtCore.Qt.QueuedConnection,
                     QtCore.Q_ARG(str, wafer_id)
                 )
-
+                
             except Exception as e:
                 logging.error(f"Failed to show mode dialog via invokeMethod: {e}")
-
+        
+        # Note: Reference drawing dialog will be triggered by INKDOT_DISTANCE command
+        # START_WAFER no longer automatically shows the ref dialog
+        
         ecd = 0
         response = self._build_response(parsed_cmd, 'START_WAFER', ecd)
+        return True, response, wafer_id
+        start_time = time.time()
+        etx_after_load = 0
+        
+        if self.main_window and ref1_drawn:
+            # Wait for model to load (detector will be set after _load_model is called)
+            while time.time() - start_time < 30:
+                if getattr(self.main_window, 'detector', None) is not None:
+                    # Model loaded, now check ETX codes
+                    etx_after_load = self._check_etx_for_start_wafer_after_model_load()
+                    logging.debug(f"✅ Model loaded and ETX checked: ETX={etx_after_load}")
+                    break
+                time.sleep(0.5)  # Check every 500ms
+            else:
+                # Model load timeout or still not loaded
+                etx_after_load = self._check_etx_for_start_wafer_after_model_load()
+                logging.warning(f"⏱️ Model load check completed with ETX={etx_after_load}")
+        
+        # Build success response with ETX value from after-load check
+        response = self._build_response(parsed_cmd, 'START_WAFER', 0, ref_drawn=ref1_drawn, etx_value=etx_after_load)
         return True, response, wafer_id
 
     def _request_reference_draw_after_inkdot_distance(self):
@@ -4041,7 +3425,7 @@ class ConnectionServer:
         # The ref persists across INKDOT_DISTANCE commands until END_LOT is received
         if self.main_window._saved_ref_box1 is not None:
             # Ref already drawn - no need to clear it or prompt again
-            logging.info("âœ… Reference already drawn - reusing existing reference for INKDOT_DISTANCE")
+            logging.info("✅ Reference already drawn - reusing existing reference for INKDOT_DISTANCE")
             return
         
         # Ref not drawn yet - show dialog to let user draw it
@@ -4156,15 +3540,15 @@ class ConnectionServer:
         parsed = self._parse_command(command)
         inst_name = parsed.get('INST_NAME', 'UNKNOWN').strip()
         
-        # âœ… FORCE PASS MODE: If enabled, return success for all commands
+        # ✅ FORCE PASS MODE: If enabled, return success for all commands
         # BUT: Still require reference drawing for INKDOT_DISTANCE
         if self.main_window and hasattr(self.main_window, 'force_pass_check'):
             if self.main_window.force_pass_check.isChecked():
-                logging.warning("ðŸ”´ FORCE PASS MODE ENABLED - Returning success for all commands")
+                logging.warning("🔴 FORCE PASS MODE ENABLED - Returning success for all commands")
                 
                 # Special case: INKDOT_DISTANCE still requires ref drawing, then return success
                 if inst_name == 'INKDOT_DISTANCE':
-                    logging.info("ðŸ“‹ INKDOT_DISTANCE - Still requesting reference drawing even in FORCE PASS mode")
+                    logging.info("📋 INKDOT_DISTANCE - Still requesting reference drawing even in FORCE PASS mode")
                     # Show ref dialog (non-blocking) and return success immediately.
                     if self.main_window:
                         QtCore.QMetaObject.invokeMethod(
@@ -4183,7 +3567,7 @@ class ConnectionServer:
                 # from returning success-only without performing the side-effects
                 # (UI labels, folder initialization) expected by external systems.
                 if inst_name == 'START_WAFER':
-                    logging.info("ðŸ”´ FORCE PASS MODE: still processing START_WAFER UI updates")
+                    logging.info("🔴 FORCE PASS MODE: still processing START_WAFER UI updates")
                     try:
                         # Reuse existing START_WAFER processing helper for validation
                         is_valid, response_full, wafer_id_ret = self._process_start_wafer(parsed)
@@ -4255,7 +3639,7 @@ class ConnectionServer:
                                               f"ETX{self._get_response_format().get('assignment', '=')}0 RESULT{self._get_response_format().get('assignment', '=')}P")
                     logging.info(f"[FORCE_PASS] {response}")
                     return response
-                elif inst_name != 'START_LOT':
+                else:
                     # For other commands: ECD=0, ETX=0
                     response = self._build_response(parsed, inst_name, 0, ref_drawn=True, etx_value=0)
                     logging.info(f"[FORCE_PASS] {response}")
@@ -4287,18 +3671,10 @@ class ConnectionServer:
                 self.main_window._wafer_control_map_name = control_map_ret
                 self.main_window._wafer_device_name = device_name_ret
                 self.main_window._wafer_lot_name = lot_name_ret
-
+                
                 # Reset lot-specific START_WAFER tracking for the new lot
                 self.main_window._start_wafer_count_by_lot = {}
                 self.main_window._seen_wafer_ids_by_lot = {}
-                self.main_window._wafer_result_summary = {}
-                self.main_window._wafer_result_history = []
-                self.main_window._wafer_generation_status = {}
-                self.main_window._load_lot_summary_json_into_results(
-                    lot_name=lot_name_ret,
-                    device_name=device_name_ret,
-                    control_map_name=control_map_ret,
-                )
                 try:
                     QtCore.QMetaObject.invokeMethod(
                         self.main_window,
@@ -4314,11 +3690,11 @@ class ConnectionServer:
                 
                 self.main_window._wafer_session_ready = False  # Not ready until START_WAFER succeeds
 
-                # âœ… Set IDI lot active flag to prevent mode switching until END_LOT
+                # ✅ Set IDI lot active flag to prevent mode switching until END_LOT
                 is_idi_mode = str(getattr(self.main_window, '_current_inspection_mode', 'IDI') or 'IDI').strip().lower() == 'idi'
                 if is_idi_mode:
                     self.main_window._idi_lot_active = True
-                    logging.info("ðŸ”’ IDI lot activated - mode switching disabled until END_LOT")
+                    logging.info("🔒 IDI lot activated - mode switching disabled until END_LOT")
 
                 try:
                     self.main_window._log_detection_control_state("START_LOT")
@@ -4355,8 +3731,8 @@ class ConnectionServer:
                 # (mode is chosen via top-bar toggle prior to START_LOT).
                 try:
                     if self.main_window:
-                        # âœ… REMOVED: Mode toggle is always available - user can switch anytime
-                        logging.info("âœ… START_LOT received - Mode toggle REMAINS ENABLED (user can switch anytime)")
+                        # ✅ REMOVED: Mode toggle is always available - user can switch anytime
+                        logging.info("✅ START_LOT received - Mode toggle REMAINS ENABLED (user can switch anytime)")
                         # Reflect current mode in the UI label
                         try:
                             cur_mode = getattr(self.main_window, '_current_inspection_mode', 'IDI')
@@ -4371,7 +3747,7 @@ class ConnectionServer:
 
                         # START_LOT will not show a ref dialog immediately.
                         # Reference drawing should be requested only by the next INKDOT_DISTANCE command.
-                        logging.info("ðŸ“‹ START_LOT received - reference drawing will be triggered by the next INKDOT_DISTANCE command only")
+                        logging.info("📋 START_LOT received - reference drawing will be triggered by the next INKDOT_DISTANCE command only")
                         
                         # In Die Count mode, prepare CMAP visualization folder immediately after START_LOT
                         try:
@@ -4390,47 +3766,43 @@ class ConnectionServer:
                                     
                                     # Store lot folder path in main_window so CMAP generation can use it
                                     self.main_window._idc_lot_folder_path = lot_folder_path
-                                    logging.info(f"âœ… Die Count: Lot folder created at START_LOT: {lot_folder_path}")
-                                    logging.info(f"âœ… Stored lot folder path for CMAP generation: {lot_folder_path}")
+                                    logging.info(f"✅ Die Count: Lot folder created at START_LOT: {lot_folder_path}")
+                                    logging.info(f"✅ Stored lot folder path for CMAP generation: {lot_folder_path}")
                                     
                                     # If CMAP files already exist, copy them to lot folder
                                     try:
                                         import shutil
                                         files_copied = False
-
-                                        cfg_cm = (self.config or {}).get('control_map', {}) if isinstance((self.config or {}).get('control_map', {}), dict) else {}
-                                        output_root = str(cfg_cm.get('new_cmap') or r"\\myse01ws2016\Setup_CM").strip()
-                                        output_root = os.path.normpath(os.path.expandvars(os.path.expanduser(output_root)))
-
+                                        
                                         # Try multiple possible locations for cmap.xml
-                                        temp_cmap = os.path.join(output_root, f"{clean_control_map}_IDC", 'cmap.xml')
-                                        logging.debug(f"ðŸ” Checking for cmap.xml at: {temp_cmap}")
+                                        temp_cmap = os.path.join(r"\\myse01ws2016\IDC_CM", f"{clean_control_map}_IDC", 'cmap.xml')
+                                        logging.debug(f"🔍 Checking for cmap.xml at: {temp_cmap}")
                                         
                                         if os.path.exists(temp_cmap):
                                             lot_cmap_path = os.path.join(lot_folder_path, 'cmap.xml')
-                                            logging.info(f"ðŸ“‹ Copying cmap.xml FROM: {temp_cmap}")
-                                            logging.info(f"ðŸ“‹ Copying cmap.xml TO: {lot_cmap_path}")
+                                            logging.info(f"📋 Copying cmap.xml FROM: {temp_cmap}")
+                                            logging.info(f"📋 Copying cmap.xml TO: {lot_cmap_path}")
                                             
                                             shutil.copy2(temp_cmap, lot_cmap_path)
                                             
                                             # VERIFY file exists after copy
                                             if os.path.exists(lot_cmap_path):
                                                 file_size = os.path.getsize(lot_cmap_path)
-                                                logging.info(f"âœ… VERIFIED: cmap.xml exists in lot folder. Size: {file_size} bytes")
+                                                logging.info(f"✅ VERIFIED: cmap.xml exists in lot folder. Size: {file_size} bytes")
                                                 files_copied = True
                                             else:
-                                                logging.error(f"âŒ FAILED: cmap.xml copy verification - file not found!")
+                                                logging.error(f"❌ FAILED: cmap.xml copy verification - file not found!")
                                         else:
-                                            logging.info(f"â„¹ï¸ cmap.xml not found at source: {temp_cmap}")
+                                            logging.info(f"ℹ️ cmap.xml not found at source: {temp_cmap}")
                                         
                                         if not files_copied:
-                                            logging.info(f"â„¹ï¸ CMAP files not found yet at START_LOT - will be copied after generation")
+                                            logging.info(f"ℹ️ CMAP files not found yet at START_LOT - will be copied after generation")
                                     except Exception as e:
-                                        logging.error(f"âŒ Error checking/copying existing CMAP files at START_LOT: {e}")
+                                        logging.error(f"❌ Error checking/copying existing CMAP files at START_LOT: {e}")
                                         import traceback
                                         logging.error(f"Traceback: {traceback.format_exc()}")
                         except Exception as e:
-                            logging.debug(f"âš ï¸ Could not prepare Die Count lot folder at START_LOT: {e}")
+                            logging.debug(f"⚠️ Could not prepare Die Count lot folder at START_LOT: {e}")
                 except Exception as e:
                     logging.error(f"Failed to lock inspection mode after START_LOT: {e}")
 
@@ -4456,8 +3828,6 @@ class ConnectionServer:
                         self.main_window._ensure_lot_log_handler(control_map_val, device_val, lot_val, getattr(self, 'client_address', None))
                 except Exception as e:
                     logging.error(f"Failed to ensure lot folder for START_WAFER: {e}")
-                # Capture the real previous wafer before overwriting app state.
-                previous_wafer_id = getattr(self.main_window, '_prev_wafer_id', None) or getattr(self.main_window, '_wafer_id', None)
                 # Check if this is a NEW wafer ID (different from previous)
                 is_new_wafer = wafer_id_ret != self.main_window._prev_wafer_id
                 
@@ -4465,8 +3835,7 @@ class ConnectionServer:
                 self.main_window._wafer_id = wafer_id_ret
                 self.main_window._wafer_session_ready = True  # References drawn, now ready!
                 current_mode = str(getattr(self.main_window, '_current_inspection_mode', 'IDI') or 'IDI').strip().lower()
-                snapshot_modes = {'idi', 'idc', 'die count'}
-                self.main_window._pending_start_wafer_snapshot = current_mode in snapshot_modes
+                self.main_window._pending_start_wafer_snapshot = (current_mode == 'idi')
                 self.main_window._first_wafer_session_complete = True  # Mark first session complete
 
                 # REINK mode: in IDI mode, if the same wafer ID appears again under the same lot.
@@ -4496,29 +3865,15 @@ class ConnectionServer:
                     if prev_reink_state != bool(show_reink):
                         if show_reink:
                             logging.info(
-                                f"[MODE_CHANGE] ðŸ” REINK MODE ENABLED (START_WAFER repeat in lot='{current_lot_key}', wafer='{wafer_id_ret}')"
+                                f"[MODE_CHANGE] 🔁 REINK MODE ENABLED (START_WAFER repeat in lot='{current_lot_key}', wafer='{wafer_id_ret}')"
                             )
                         else:
                             logging.info(
-                                f"[MODE_CHANGE] ðŸ” REINK MODE DISABLED (new wafer in lot='{current_lot_key}', wafer='{wafer_id_ret}')"
+                                f"[MODE_CHANGE] 🔁 REINK MODE DISABLED (new wafer in lot='{current_lot_key}', wafer='{wafer_id_ret}')"
                             )
                 except Exception as e:
                     logging.warning(f"Failed to evaluate REINK mode for START_WAFER: {e}")
                 
-                # Capture the real previous wafer before overwriting app state.
-                previous_wafer_id = getattr(self.main_window, '_prev_wafer_id', None) or getattr(self.main_window, '_wafer_id', None)
-                if previous_wafer_id and str(previous_wafer_id).strip() != str(wafer_id_ret).strip():
-                    try:
-                        QtCore.QMetaObject.invokeMethod(
-                            self.main_window,
-                            '_flush_previous_wafer_reports',
-                            QtCore.Qt.QueuedConnection,
-                            QtCore.Q_ARG(str, previous_wafer_id),
-                            QtCore.Q_ARG(str, 'START_WAFER')
-                        )
-                    except Exception as e:
-                        logging.warning(f"âš ï¸ Failed to queue previous wafer reports flush on START_WAFER: {e}")
-
                 # Step 1: Update UI labels via main thread (thread-safe)
                 try:
                     # Use MainWindow thread-safe slot to avoid race when label not yet created
@@ -4537,9 +3892,13 @@ class ConnectionServer:
                     "_auto_initialize_wafer_session",
                     QtCore.Qt.QueuedConnection
                 )
-
-                self.main_window._wafer_id = wafer_id_ret
+                
+                # Update previous wafer ID tracker
                 self.main_window._prev_wafer_id = wafer_id_ret
+                
+                # Update previous wafer ID tracker
+                self.main_window._prev_wafer_id = wafer_id_ret
+                
                 status = "SUCCESS"
             else:
                 status = "FAILED"
@@ -4550,13 +3909,13 @@ class ConnectionServer:
         elif inst_name == 'INSP_TEST':
             pos = parsed.get('POS', '').strip()
             current_mode = str(getattr(self.main_window, '_current_inspection_mode', 'IDI') or 'IDI').strip().lower() if self.main_window else 'idi'
-            is_snapshot_mode = current_mode in ('idi', 'idc', 'die count')
+            is_snapshot_mode = current_mode in ('idi', 'idc')
 
             if self.main_window and is_snapshot_mode and getattr(self.main_window, '_pending_start_wafer_snapshot', False):
                 try:
                     self.main_window._maybe_save_start_wafer_snapshot()
                 except Exception as e:
-                    logging.warning(f"âš ï¸ Failed to save pending START_WAFER snapshot on INSP_TEST: {e}")
+                    logging.warning(f"⚠️ Failed to save pending START_WAFER snapshot on INSP_TEST: {e}")
             
             # Route to inspection handler
             inspection_handler = inkdot_distance_handler.get_inspection_handler()
@@ -4605,13 +3964,13 @@ class ConnectionServer:
         elif inst_name == 'INSP_SKIP':
             pos = parsed.get('POS', '').strip()
             current_mode = str(getattr(self.main_window, '_current_inspection_mode', 'IDI') or 'IDI').strip().lower() if self.main_window else 'idi'
-            is_snapshot_mode = current_mode in ('idi', 'idc', 'die count')
+            is_snapshot_mode = current_mode in ('idi', 'idc')
 
             if self.main_window and is_snapshot_mode and getattr(self.main_window, '_pending_start_wafer_snapshot', False):
                 try:
                     self.main_window._maybe_save_start_wafer_snapshot()
                 except Exception as e:
-                    logging.warning(f"âš ï¸ Failed to save pending START_WAFER snapshot on INSP_SKIP: {e}")
+                    logging.warning(f"⚠️ Failed to save pending START_WAFER snapshot on INSP_SKIP: {e}")
 
             # Route to inspection handler
             inspection_handler = inkdot_distance_handler.get_inspection_handler()
@@ -4672,86 +4031,16 @@ class ConnectionServer:
             # Route to END_LOT handler (catch exceptions to avoid crashing)
             end_lot_handler = inkdot_distance_handler.get_end_lot_handler()
             end_lot_handler.main_window = self.main_window  # Ensure main_window reference is set
-            if self.main_window:
-                self.main_window._end_lot_counting_active = True
-                try:
-                    QtCore.QMetaObject.invokeMethod(
-                        self.main_window,
-                        'show_end_lot_loading',
-                        QtCore.Qt.QueuedConnection,
-                        QtCore.Q_ARG(str, 'Counting final wafer and preparing lot summary...'),
-                        QtCore.Q_ARG(int, 0)
-                    )
-                except Exception:
-                    logging.debug('Could not show END_LOT counting dialog', exc_info=True)
             try:
                 is_valid, error_code, response, msg = end_lot_handler.process_command(command)
             except Exception as e:
                 logging.exception(f"Exception while processing END_LOT: {e}")
                 is_valid, error_code, response, msg = False, 1, '', f"Exception: {e}"
-            finally:
-                if self.main_window:
-                    try:
-                        QtCore.QMetaObject.invokeMethod(
-                            self.main_window,
-                            '_update_wafer_result_list',
-                            QtCore.Qt.QueuedConnection
-                        )
-                        lot_status = getattr(end_lot_handler, '_last_lot_json_status', None)
-                        completion_deferred = bool(
-                            is_valid
-                            and isinstance(lot_status, dict)
-                            and str(lot_status.get('status', '')).upper() == 'DEFERRED'
-                        )
-                        completion_success = bool(
-                            is_valid
-                            and isinstance(lot_status, dict)
-                            and str(lot_status.get('status', '')).upper() == 'SUCCESS'
-                        )
-                        if completion_success:
-                            completion_message = str(lot_status.get('message') or 'Lot reports and summary were created successfully.')
-                        else:
-                            failure_message = lot_status.get('message') if isinstance(lot_status, dict) else None
-                            completion_message = str(
-                                failure_message
-                                or msg
-                                or 'Lot reports or summary could not be completed. Check the log.'
-                            )
-                        self.main_window._last_lot_json_status = {
-                            **(lot_status if isinstance(lot_status, dict) else {}),
-                            'status': (
-                                'SUCCESS' if completion_success else
-                                'DEFERRED' if completion_deferred else
-                                'FAIL'
-                            ),
-                            'message': completion_message,
-                        }
-                        QtCore.QMetaObject.invokeMethod(
-                            self.main_window,
-                            'update_end_lot_loading',
-                            QtCore.Qt.QueuedConnection,
-                            QtCore.Q_ARG(str, 'Lot counting finished. See the result.'),
-                            QtCore.Q_ARG(int, 100)
-                        )
-                        QtCore.QMetaObject.invokeMethod(
-                            self.main_window,
-                            'show_end_lot_result',
-                            QtCore.Qt.QueuedConnection,
-                            QtCore.Q_ARG(
-                                str,
-                                'SUCCESS' if completion_success else 'DEFERRED' if completion_deferred else 'FAIL',
-                            ),
-                            QtCore.Q_ARG(str, completion_message),
-                        )
-                    except Exception:
-                        logging.debug('Could not finish END_LOT counting dialog/update', exc_info=True)
-                    finally:
-                        self.main_window._end_lot_counting_active = False
 
-            # âœ… Clear IDI lot active flag when END_LOT succeeds so user can switch modes
+            # ✅ Clear IDI lot active flag when END_LOT succeeds so user can switch modes
             if is_valid and self.main_window:
                 self.main_window._idi_lot_active = False
-                logging.info("ðŸ”“ IDI lot ended - mode switching re-enabled")
+                logging.info("🔓 IDI lot ended - mode switching re-enabled")
 
             status = "SUCCESS" if is_valid else "FAILED"
             # Clear inkdot result UI when lot ends
@@ -4777,7 +4066,7 @@ class ConnectionServer:
             # Handle connection close based on clear success
             if is_valid:
                 # SUCCESS: schedule immediate disconnect (tiny positive delay so loop triggers)
-                logging.info(f"âœ… END_LOT: Clear successful - scheduling immediate disconnect")
+                logging.info(f"✅ END_LOT: Clear successful - scheduling immediate disconnect")
                 try:
                     self.schedule_disconnect(0.01)
                 except Exception:
@@ -4789,7 +4078,7 @@ class ConnectionServer:
                         pass
             else:
                 # FAILURE: do not automatically close the connection.
-                logging.warning("âš ï¸ END_LOT: Clear failed - connection will remain open until remote closes (no automatic timeout)")
+                logging.warning("⚠️ END_LOT: Clear failed - connection will remain open until remote closes (no automatic timeout)")
 
             logging.info(response)
 
@@ -4802,6 +4091,25 @@ class ConnectionServer:
             except Exception:
                 logging.exception("Failed to remove end_lot_flow.log handler")
 
+            # If running in Die Count mode, prompt operator for control map name now
+            try:
+                if self.main_window and getattr(self.main_window, '_current_inspection_mode', None) == 'Die Count':
+                    try:
+                        # clear previous control map and ask for a new one (UI-thread)
+                        try:
+                            self.main_window._wafer_control_map_name = None
+                        except Exception:
+                            pass
+                        QtCore.QMetaObject.invokeMethod(
+                            self.main_window,
+                            'prompt_for_control_map_name',
+                            QtCore.Qt.QueuedConnection
+                        )
+                    except Exception:
+                        logging.exception('Failed to invoke control map prompt after END_LOT')
+            except Exception:
+                pass
+
             return response
         
         elif inst_name == 'INKDOT_DISTANCE':
@@ -4812,85 +4120,69 @@ class ConnectionServer:
                 
                 force_pass_requested = getattr(self.main_window, '_pending_force_pass_inkdot_distance', False)
                 if current_mode == 'Die Count':
-                    # âœ… Die Count mode: Refs are already drawn after control map name prompt
-                    # Wait only for the number of refs the operator selected (or timeout gracefully).
-                    logging.info("ðŸ“‹ INKDOT_DISTANCE in Die Count mode: refs already drawn after control map prompt (checking...)")
+                    # ✅ Die Count mode: Refs are already drawn after control map name prompt
+                    # No need to ask again - just wait for all three IDC refs to be present (or timeout gracefully)
+                    logging.info("📋 INKDOT_DISTANCE in Die Count mode: refs already drawn after control map prompt (checking...)")
                     
-                    required_ref_count = self.main_window._get_required_ref_count()
-
-                    # Wait for the selected number of IDC refs (with timeout for safety)
+                    # Wait for all three IDC refs to be drawn (with timeout for safety)
                     timeout_sec = 30
                     start_wait = time.time()
-                    refs_ready = False
                     while True:
-                        drawn_ref_count = self.main_window.count_drawn_refs()
-                        refs_ready = self.main_window._required_refs_drawn()
-                        if refs_ready:
-                            logging.info(
-                                "âœ… Selected IDC refs drawn (%s/%s) - proceeding to respond to INKDOT_DISTANCE",
-                                drawn_ref_count,
-                                required_ref_count,
-                            )
+                        all_refs_drawn = (
+                            getattr(self.main_window, '_saved_ref_box1', None) is not None and
+                            getattr(self.main_window, '_saved_ref_box2', None) is not None and
+                            getattr(self.main_window, '_saved_ref_box3', None) is not None
+                        )
+                        if all_refs_drawn:
+                            logging.info("✅ All 3 IDC refs drawn - proceeding to respond to INKDOT_DISTANCE")
                             break
                         if getattr(self.main_window, '_pending_force_pass_inkdot_distance', False):
-                            logging.info("ðŸŸ¡ Force pass requested during Die Count INKDOT_DISTANCE wait - skipping reference drawing")
+                            logging.info("🟡 Force pass requested during Die Count INKDOT_DISTANCE wait - skipping reference drawing")
                             break
                         elapsed = time.time() - start_wait
                         if elapsed > timeout_sec:
-                            logging.warning(
-                                "âš ï¸ INKDOT_DISTANCE timeout waiting for %s refs (have %s, waited %.1fs) - aborting; operator can use Track In to enter a control map and draw refs",
-                                required_ref_count,
-                                drawn_ref_count,
-                                elapsed,
-                            )
+                            logging.warning(f"⚠️ INKDOT_DISTANCE timeout waiting for 3 refs (waited {elapsed:.1f}s) - proceeding anyway")
                             break
                         time.sleep(0.1)
 
-                    if not refs_ready:
-                        try:
-                            parsed = self._parse_command(command)
-                            if self.main_window:
-                                try:
-                                    self.main_window._selected_inkdot_result = None
-                                except Exception:
-                                    pass
-                                try:
-                                    self.main_window._pending_force_pass_inkdot_distance = False
-                                except Exception:
-                                    pass
-                            response = self._build_response(parsed, 'INKDOT_DISTANCE', ecd=1)
-                            logging.error(f"âŒ INKDOT_DISTANCE aborted: IDC refs are missing after {timeout_sec}s. Use Track In to enter the control map and draw refs. Response={response}")
-                            return response
-                        except Exception:
-                            logging.exception('Error while aborting INKDOT_DISTANCE after missing refs timeout')
-                            parsed = self._parse_command(command)
-                            return self._build_response(parsed, 'INKDOT_DISTANCE', ecd=1)
-
                     # Show confirmation dialog after refs are drawn, before allowing INKDOT_DISTANCE to proceed
-                    if self.main_window:
-  
+                    if all_refs_drawn and self.main_window:
                         # Ensure we have a control map name set; if not, ask operator now
                         cm_name = getattr(self.main_window, '_wafer_control_map_name', None) or getattr(self, '_current_control_map_name', None)
                         if not cm_name:
-                            logging.warning('INKDOT_DISTANCE has no control map; operator must click Track In to enter one.')
-                            response = self._build_response(self._parse_command(command), 'INKDOT_DISTANCE', ecd=1)
-                            return response
+                            try:
+                                QtCore.QMetaObject.invokeMethod(
+                                    self.main_window,
+                                    'prompt_for_control_map_name',
+                                    QtCore.Qt.QueuedConnection
+                                )
+                            except Exception:
+                                logging.exception('Failed to invoke control map prompt')
+                            # Wait until operator supplies control map or force-pass requested
+                            while True:
+                                cm_name = getattr(self.main_window, '_wafer_control_map_name', None)
+                                if cm_name:
+                                    break
+                                if getattr(self.main_window, '_pending_force_pass_inkdot_distance', False):
+                                    logging.info('🟡 Force pass requested during control map prompt - proceeding without control map')
+                                    break
+                                time.sleep(0.1)
                         control_map_name = cm_name or getattr(self, '_current_control_map_name', None) or 'UNKNOWN'
                         # CMap already generated after ref drawing; do not generate or block here.
                         generated_path = getattr(self, '_idc_cmap_generated_path', None)
                         if generated_path:
-                            logging.info(f"ðŸ“‹ IDC cmap already generated for {control_map_name}: {generated_path}")
+                            logging.info(f"📋 IDC cmap already generated for {control_map_name}: {generated_path}")
                         else:
-                            logging.info(f"ðŸ“‹ IDC cmap not found yet for {control_map_name}; automatic generation occurs after ref drawing.")
+                            logging.info(f"📋 IDC cmap not found yet for {control_map_name}; automatic generation occurs after ref drawing.")
 
                     # Set POS to 0 for Die Count mode (no inkdot position selector)
                     self.main_window._selected_inkdot_result = 0
                     
                 else:
                     # IDI mode: standard reference drawing with inkdot position selector
-                    logging.info("ðŸ“‹ INKDOT_DISTANCE in IDI mode: requesting reference dialog")
+                    logging.info("📋 INKDOT_DISTANCE in IDI mode: requesting reference dialog")
                     if force_pass_requested:
-                        logging.info("ðŸŸ¡ Force pass already requested before IDI ref drawing - skipping reference drawing")
+                        logging.info("🟡 Force pass already requested before IDI ref drawing - skipping reference drawing")
                     else:
                         QtCore.QMetaObject.invokeMethod(
                             self.main_window,
@@ -4902,10 +4194,10 @@ class ConnectionServer:
                     while True:
                         ref1_drawn = getattr(self.main_window, '_saved_ref_box1', None) is not None
                         if ref1_drawn:
-                            logging.info("âœ… Ref1 drawn - proceeding to load model and respond")
+                            logging.info("✅ Ref1 drawn - proceeding to load model and respond")
                             break
                         if getattr(self.main_window, '_pending_force_pass_inkdot_distance', False):
-                            logging.info("ðŸŸ¡ Force pass requested during IDI INKDOT_DISTANCE wait - skipping reference drawing")
+                            logging.info("🟡 Force pass requested during IDI INKDOT_DISTANCE wait - skipping reference drawing")
                             break
                         time.sleep(0.1)
                         
@@ -4913,7 +4205,7 @@ class ConnectionServer:
                     if not force_pass_requested:
                         try:
                             if getattr(self.main_window, 'detector', None) is None:
-                                logging.info("ðŸ”„ Loading model before responding to INKDOT_DISTANCE")
+                                logging.info("🔄 Loading model before responding to INKDOT_DISTANCE")
                                 # Invoke model loading on main thread via Qt signal
                                 QtCore.QMetaObject.invokeMethod(
                                     self.main_window,
@@ -4924,16 +4216,16 @@ class ConnectionServer:
                                 load_start = time.time()
                                 while time.time() - load_start < 30:
                                     if getattr(self.main_window, 'detector', None) is not None:
-                                        logging.info("âœ… Model loaded")
+                                        logging.info("✅ Model loaded")
                                         break
                                     if getattr(self.main_window, '_pending_force_pass_inkdot_distance', False):
-                                        logging.info("ðŸŸ¡ Force pass requested while loading model - skipping further load wait")
+                                        logging.info("🟡 Force pass requested while loading model - skipping further load wait")
                                         break
                                     time.sleep(0.5)
                         except Exception as e:
                             logging.error(f"Error loading model: {e}")
                     else:
-                        logging.info("ðŸŸ¡ Force pass already requested before IDI ref drawing - skipping reference drawing and model load")
+                        logging.info("🟡 Force pass already requested before IDI ref drawing - skipping reference drawing and model load")
             
             # Now process and respond to INKDOT_DISTANCE
             inkdot_handler = inkdot_distance_handler.get_inkdot_distance_handler()
@@ -4941,12 +4233,12 @@ class ConnectionServer:
             inkdot_handler.main_window = self.main_window
             is_valid, error_code, response, msg = inkdot_handler.process_command(command, self._current_control_map_name)
 
-            # âœ… FORCE PASS override for INKDOT_DISTANCE
+            # ✅ FORCE PASS override for INKDOT_DISTANCE
             if self.main_window and getattr(self.main_window, '_pending_force_pass_inkdot_distance', False):
                 parsed = self._parse_command(command)
                 response = self._build_response(parsed, 'INKDOT_DISTANCE', ecd=0, etx_value=1)
                 logging.info(
-                    "ðŸŸ¢ FORCE PASS ACTIVE: Overriding INKDOT_DISTANCE response for MID=%s TID=%s -> %s",
+                    "🟢 FORCE PASS ACTIVE: Overriding INKDOT_DISTANCE response for MID=%s TID=%s -> %s",
                     parsed.get('MID', ''), parsed.get('TID', ''), response
                 )
                 is_valid = True
@@ -4954,7 +4246,7 @@ class ConnectionServer:
                 msg = "Force pass activated - INKDOT_DISTANCE successful"
                 # Reset the flag after use
                 self.main_window._pending_force_pass_inkdot_distance = False
-                logging.info("ðŸ”„ Force pass flag reset for next command")
+                logging.info("🔄 Force pass flag reset for next command")
 
             status = "SUCCESS" if is_valid else "FAILED"
             logging.info(response)
@@ -5016,7 +4308,7 @@ class ConnectionServer:
                 self.server_socket.bind((self.host, self.port))
                 self.server_socket.listen(1)
 
-                logging.debug(f"âœ… Server listening on {self.host}:{self.port}")
+                logging.debug(f"✅ Server listening on {self.host}:{self.port}")
 
                 while self.running:
                     try:
@@ -5071,14 +4363,14 @@ class ConnectionServer:
                                         return False
                                     msg = record.getMessage()
                                     allowed_tokens = [
-                                        "ðŸ“‹ Detection Controls State",
+                                        "📋 Detection Controls State",
                                         "[COMMAND_RECEIVE]",
                                         "[COMMAND_RECEIVED]",
                                         "[RESPONSE_SENT]",
                                         "[RESPONSE_SENT_TO_MAPPER]",
                                         "[MODE_CHANGE]",
-                                        "ðŸ”˜ Mode toggled",
-                                        "ðŸ”˜ Mode change confirmed"
+                                        "🔘 Mode toggled",
+                                        "🔘 Mode change confirmed"
                                     ]
                                     return any(token in msg for token in allowed_tokens)
 
@@ -5145,7 +4437,7 @@ class ConnectionServer:
                             logging.warning(f"[SOCKET_CONFIG] Could not apply all socket options: {e}")
                         
                         # Keep socket blocking with keepalive; do NOT enforce an application-level socket timeout
-                        # per configuration â€” connection is closed only when remote side closes or keepalive detects failure.
+                        # per configuration — connection is closed only when remote side closes or keepalive detects failure.
                         logging.info(f"[SOCKET_CONFIG] Using TCP keepalive; no application socket timeout configured")
                         
                         command_count = 0
@@ -5354,18 +4646,12 @@ class MainWindow(QtWidgets.QWidget):
     
     # Signals for thread-safe operations from worker thread
     signal_show_violation_popup = QtCore.pyqtSignal(object)  # Emits drawn image
-    signal_show_start_lot_map_error = QtCore.pyqtSignal(str)
-    signal_show_end_lot_payload_preview = QtCore.pyqtSignal(str)
-
-    def _on_signal_show_start_lot_map_error(self, message):
-        """Show START_LOT map validation errors safely on the Qt UI thread."""
-        QtWidgets.QMessageBox.warning(self, "Invalid Control Map Name", message)
     
     def _on_signal_show_violation_popup(self, violation_frame):
         """Slot for thread-safe violation popup display from worker thread."""
         try:
             if violation_frame is None:
-                logging.warning("âš ï¸ Cannot show popup: violation_frame is None")
+                logging.warning("⚠️ Cannot show popup: violation_frame is None")
                 return
             # Always create and show a fresh popup for each violation emission.
             # This ensures the popup is shown every time a violation occurs
@@ -5376,7 +4662,7 @@ class MainWindow(QtWidgets.QWidget):
                 popup.show()
                 # Keep reference to latest popup for potential later use
                 self._violation_popup = popup
-                logging.info("âœ… Violation popup shown (thread-safe)")
+                logging.info("✅ Violation popup shown (thread-safe)")
             except Exception as e:
                 logging.error(f"Failed to create/show violation popup: {e}")
         except Exception as e:
@@ -5394,12 +4680,12 @@ class MainWindow(QtWidgets.QWidget):
         """Handle a simultaneous INSP_TEST/INSP_SKIP failure on the main Qt thread."""
         try:
             if frame is None:
-                logging.warning("âš ï¸ Cannot handle dual inspection failure: frame is None")
+                logging.warning("⚠️ Cannot handle dual inspection failure: frame is None")
                 return
 
             if not self.session_info or not self.session_info.get("wafer_folder"):
                 logging.warning(
-                    "âš ï¸ Cannot handle dual inspection failure: session wafer folder is unavailable"
+                    "⚠️ Cannot handle dual inspection failure: session wafer folder is unavailable"
                 )
                 return
 
@@ -5417,11 +4703,11 @@ class MainWindow(QtWidgets.QWidget):
                     popup.resize(900, 700)
                     popup.show()
                     logging.info(
-                        "âœ… Dual inspection failure popup shown "
+                        "✅ Dual inspection failure popup shown "
                         f"(INSP_TEST POS={insp_test_pos}, INSP_SKIP POS={insp_skip_pos})"
                     )
                 except Exception as popup_ex:
-                    logging.warning(f"âš ï¸ Failed to show dual failure popup: {popup_ex}")
+                    logging.warning(f"⚠️ Failed to show dual failure popup: {popup_ex}")
 
             test_saved = self.save_inspection_image(
                 save_image if save_image is not None else frame,
@@ -5439,18 +4725,18 @@ class MainWindow(QtWidgets.QWidget):
             )
 
             logging.info(
-                "âœ… Dual inspection failure handled: "
+                "✅ Dual inspection failure handled: "
                 f"INSP_TEST={insp_test_result} POS={insp_test_pos}, "
                 f"INSP_SKIP={insp_skip_result} POS={insp_skip_pos}"
             )
 
             if test_saved[0] or skip_saved[0]:
                 logging.info(
-                    "âœ… Saved dual failure images: "
+                    "✅ Saved dual failure images: "
                     f"active_die={test_saved[1]} non_active_die={skip_saved[1]}"
                 )
         except Exception as e:
-            logging.exception(f"âŒ Error handling dual inspection failure: {e}")
+            logging.exception(f"❌ Error handling dual inspection failure: {e}")
 
     def _show_inspection_failure_popup(self, display_frame, inst_name: str, pos: str):
         """Show inspection failure popup and force it visible on top.
@@ -5483,10 +4769,10 @@ class MainWindow(QtWidgets.QWidget):
             QtCore.QTimer.singleShot(30, popup.activateWindow)
 
             self._violation_popup = popup
-            logging.info(f"âœ… Inspection failure popup shown for {inst_name} at {pos}")
+            logging.info(f"✅ Inspection failure popup shown for {inst_name} at {pos}")
             return True
         except Exception as popup_ex:
-            logging.warning(f"âš ï¸ Failed to show inspection failure popup: {popup_ex}")
+            logging.warning(f"⚠️ Failed to show inspection failure popup: {popup_ex}")
             return False
         
     def _resolve_current_wafer_folder(self):
@@ -5525,852 +4811,11 @@ class MainWindow(QtWidgets.QWidget):
         # left as a no-op to avoid writing `wafer_summary.txt` files.
         return
 
-    def _parse_die_count_summary(self, die_count_path: str):
-        """Read PASS, GOOD DIE COUNT, and TOTAL from die_count.txt."""
-        if not die_count_path or not os.path.exists(die_count_path):
-            return {'pass': 0, 'fail': 0, 'good_die_count': 0, 'total': 0, 'path': die_count_path}
-        pass_total = 0
-        fail_total = 0
-        good_die_count = 0
-        total_total = 0
-        try:
-            with open(die_count_path, 'r', encoding='utf-8') as fh:
-                for line in fh:
-                    line = line.strip()
-                    if line.startswith('PASS='):
-                        try:
-                            pass_total = int(line.split('=', 1)[1])
-                        except ValueError:
-                            pass_total = 0
-                    elif line.startswith('FAIL='):
-                        try:
-                            fail_total = int(line.split('=', 1)[1])
-                        except ValueError:
-                            fail_total = 0
-                    elif line.upper().startswith('GOOD DIE COUNT='):
-                        try:
-                            good_die_count = int(line.split('=', 1)[1])
-                        except ValueError:
-                            good_die_count = 0
-                    elif line.startswith('TOTAL='):
-                        try:
-                            total_total = int(line.split('=', 1)[1])
-                        except ValueError:
-                            total_total = 0
-        except Exception:
-            pass
-        if total_total <= 0:
-            total_total = pass_total + fail_total
-        if good_die_count <= 0 and total_total > pass_total:
-            good_die_count = total_total - pass_total
-        return {
-            'pass': int(pass_total),
-            'fail': int(fail_total),
-            'good_die_count': int(good_die_count),
-            'total': int(total_total),
-            'path': die_count_path,
-        }
-
-    def _load_lot_summary_json_into_results(self, lot_name: str | None = None, device_name: str | None = None,
-                                            control_map_name: str | None = None) -> bool:
-        """Load existing lot_summary.json data for the current lot into the die-count wafer table."""
-        try:
-            lot_name = (lot_name or getattr(self, '_wafer_lot_name', '') or '').strip()
-            device_name = (device_name or getattr(self, '_wafer_device_name', '') or '').strip()
-            control_map_name = (control_map_name or getattr(self, '_wafer_control_map_name', '') or '').strip()
-
-            if not lot_name:
-                return False
-
-            def _parse_die_count_file(die_count_path: str) -> dict:
-                pass_total = 0
-                fail_total = 0
-                good_die_count = 0
-                total_total = 0
-                if not die_count_path or not os.path.exists(die_count_path):
-                    return {'pass': 0, 'fail': 0, 'good_die_count': 0, 'total': 0, 'path': die_count_path}
-                try:
-                    with open(die_count_path, 'r', encoding='utf-8') as fh:
-                        for line in fh:
-                            line = line.strip()
-                            if line.startswith('PASS='):
-                                try:
-                                    pass_total = int(line.split('=', 1)[1])
-                                except ValueError:
-                                    pass_total = 0
-                            elif line.startswith('FAIL='):
-                                try:
-                                    fail_total = int(line.split('=', 1)[1])
-                                except ValueError:
-                                    fail_total = 0
-                            elif line.upper().startswith('GOOD DIE COUNT='):
-                                try:
-                                    good_die_count = int(line.split('=', 1)[1])
-                                except ValueError:
-                                    good_die_count = 0
-                            elif line.startswith('TOTAL='):
-                                try:
-                                    total_total = int(line.split('=', 1)[1])
-                                except ValueError:
-                                    total_total = 0
-                except Exception:
-                    return {'pass': 0, 'fail': 0, 'good_die_count': 0, 'total': 0, 'path': die_count_path}
-                if total_total <= 0:
-                    total_total = pass_total + fail_total
-                if good_die_count <= 0 and total_total > pass_total:
-                    good_die_count = total_total - pass_total
-                return {
-                    'pass': int(pass_total),
-                    'fail': int(fail_total),
-                    'good_die_count': int(good_die_count),
-                    'total': int(total_total),
-                    'path': die_count_path,
-                }
-
-            def _safe_attr(name: str, default=None):
-                try:
-                    return getattr(self, name, default)
-                except RuntimeError:
-                    return default
-
-            def _candidate_lot_summary_files() -> list[str]:
-                base_root = RESOLVED.get('tink_dir', 'YOLO_snapshots') if isinstance(RESOLVED, dict) else 'YOLO_snapshots'
-                if not isinstance(base_root, str):
-                    base_root = str(base_root)
-                candidates = []
-                active_wafer_id = ''
-                active_wafer_id = str(_safe_attr('_wafer_id', '') or '').strip()
-                session_info = _safe_attr('session_info', {}) or {}
-                if isinstance(session_info, dict):
-                    active_wafer_id = (str(session_info.get('wafer_id') or active_wafer_id) or active_wafer_id).strip()
-                    wafer_folder = session_info.get('wafer_folder') or session_info.get('session_folder')
-                    if wafer_folder:
-                        candidates.append(str(wafer_folder))
-                        candidates.append(os.path.join(str(wafer_folder), 'lot_summary.json'))
-                        candidates.append(os.path.dirname(str(wafer_folder)))
-
-                candidate_roots = [base_root]
-                for root in candidate_roots:
-                    if not root:
-                        continue
-                    if control_map_name:
-                        clean_control_map = control_map_name.replace('FET_', '')
-                        candidates.append(os.path.join(root, clean_control_map, device_name, lot_name) if device_name else os.path.join(root, clean_control_map, lot_name))
-                        candidates.append(os.path.join(root, control_map_name, device_name, lot_name) if device_name else os.path.join(root, control_map_name, lot_name))
-                        if active_wafer_id:
-                            candidates.append(os.path.join(root, clean_control_map, device_name, lot_name, active_wafer_id) if device_name else os.path.join(root, clean_control_map, lot_name, active_wafer_id))
-                            candidates.append(os.path.join(root, control_map_name, device_name, lot_name, active_wafer_id) if device_name else os.path.join(root, control_map_name, lot_name, active_wafer_id))
-                    if device_name:
-                        candidates.append(os.path.join(root, device_name, lot_name))
-                        if active_wafer_id:
-                            candidates.append(os.path.join(root, device_name, lot_name, active_wafer_id))
-                    candidates.append(os.path.join(root, lot_name))
-                    if active_wafer_id:
-                        candidates.append(os.path.join(root, lot_name, active_wafer_id))
-                if os.path.isabs(lot_name):
-                    candidates.append(os.path.join(lot_name, 'lot_summary.json'))
-                    candidates.append(lot_name)
-                    if active_wafer_id:
-                        candidates.append(os.path.join(lot_name, active_wafer_id))
-                seen = set()
-                ordered = []
-                for item in candidates:
-                    if not item:
-                        continue
-                    candidate = os.path.normpath(str(item))
-                    if candidate in seen:
-                        continue
-                    seen.add(candidate)
-                    ordered.append(candidate)
-                return ordered
-
-            def _build_summary_from_lot_directory(candidate_dir: str) -> dict:
-                summary = {}
-                if not os.path.isdir(candidate_dir):
-                    return summary
-                for entry in sorted(os.listdir(candidate_dir), key=lambda item: str(item).lower()):
-                    wafer_path = os.path.join(candidate_dir, entry)
-                    if not os.path.isdir(wafer_path):
-                        continue
-                    normalized_id, display_label = self._normalize_lot_summary_wafer_item(entry)
-                    if not normalized_id:
-                        continue
-                    die_count_path = os.path.join(wafer_path, 'die_count.txt')
-                    die_count_info = _parse_die_count_file(die_count_path)
-                    pass_total = int(die_count_info.get('pass', 0) or 0)
-                    fail_total = int(die_count_info.get('fail', 0) or 0)
-                    total_total = int(die_count_info.get('total', 0) or 0)
-                    if total_total <= 0:
-                        total_total = pass_total + fail_total
-                    t_total = total_total
-                    wafer_t_locations_path = os.path.join(wafer_path, 'wafer_t_locations.txt')
-                    if os.path.exists(wafer_t_locations_path):
-                        try:
-                            with open(wafer_t_locations_path, 'r', encoding='utf-8', errors='ignore') as fh:
-                                for line in fh:
-                                    match = re.search(r'#\s*Total\s*T\s*locations\s*:\s*(\d+)', line, flags=re.IGNORECASE)
-                                    if match:
-                                        t_total = int(match.group(1))
-                                        break
-                        except Exception:
-                            pass
-                    summary[display_label] = {
-                        'pass': pass_total,
-                        'fail': fail_total,
-                        'total': total_total,
-                        'pdpw': max(t_total - pass_total, 0),
-                        'path': wafer_path,
-                        'trigger': 'existing_wafer_folder',
-                    }
-                return summary
-
-            summary_from_json = {}
-            json_candidate = None
-            for candidate in _candidate_lot_summary_files():
-                if os.path.isdir(candidate):
-                    candidate_json_path = os.path.join(candidate, 'lot_summary.json')
-                else:
-                    candidate_json_path = candidate
-                if not os.path.isfile(candidate_json_path):
-                    continue
-
-                try:
-                    with open(candidate_json_path, 'r', encoding='utf-8') as fh:
-                        payload = json.load(fh)
-                except Exception:
-                    logging.warning(f"âš ï¸ Failed to read lot summary JSON at {candidate_json_path}", exc_info=True)
-                    continue
-
-                if not isinstance(payload, dict):
-                    continue
-
-                original_wafer_ids = payload.get('WaferIDs', []) or []
-                original_good_counts = payload.get('GoodDieCount', []) or []
-                filtered_wafer_ids = []
-                filtered_good_counts = []
-                for index, wafer_id in enumerate(original_wafer_ids):
-                    normalized_id, _ = self._normalize_lot_summary_wafer_item(wafer_id)
-                    if not normalized_id:
-                        continue
-                    filtered_wafer_ids.append(wafer_id)
-                    if index < len(original_good_counts):
-                        filtered_good_counts.append(original_good_counts[index])
-
-                if filtered_wafer_ids != original_wafer_ids:
-                    payload['WaferIDs'] = filtered_wafer_ids
-                    payload['GoodDieCount'] = filtered_good_counts
-                    try:
-                        with open(candidate_json_path, 'w', encoding='utf-8') as fh:
-                            json.dump(payload, fh, indent=4)
-                            fh.write('\n')
-                        logging.info("Removed non-wafer entries from lot summary: %s", candidate_json_path)
-                    except Exception:
-                        logging.warning("Failed to clean non-wafer entries from lot summary: %s", candidate_json_path, exc_info=True)
-
-                payload_lot_id = str(payload.get('LotId') or '').strip()
-                active_wafer_id = str(_safe_attr('_wafer_id', '') or '').strip()
-                session_info = _safe_attr('session_info', {}) or {}
-                if isinstance(session_info, dict):
-                    active_wafer_id = str(session_info.get('wafer_id') or active_wafer_id or '').strip()
-                if payload_lot_id and payload_lot_id != lot_name and payload_lot_id != active_wafer_id:
-                    if payload_lot_id.lower() != lot_name.lower() and payload_lot_id.lower() != active_wafer_id.lower():
-                        continue
-
-                json_candidate = candidate_json_path
-                wafer_ids = filtered_wafer_ids
-                good_counts = filtered_good_counts
-                summary_from_json = {}
-
-                for index, wafer_id in enumerate(wafer_ids):
-                    wafer_name = str(wafer_id).strip()
-                    if not wafer_name:
-                        continue
-                    normalized_id, display_label = self._normalize_lot_summary_wafer_item(wafer_name)
-                    if not normalized_id:
-                        continue
-                    try:
-                        pdpw_value = int(str(good_counts[index]) if index < len(good_counts) else 0)
-                    except (TypeError, ValueError):
-                        pdpw_value = 0
-                    summary_from_json[display_label] = {
-                        'pass': pdpw_value,
-                        'fail': 0,
-                        'total': pdpw_value,
-                        'pdpw': pdpw_value,
-                        'path': candidate_json_path,
-                        'trigger': 'lot_summary.json',
-                        'source': 'lot_summary.json',
-                    }
-
-                if summary_from_json:
-                    self._wafer_result_summary = dict(sorted(summary_from_json.items(), key=lambda item: self._wafer_sort_key(item[0], item[1])))
-                    self._wafer_result_history = list(self._wafer_result_summary.keys())
-                    self._wafer_generation_status = {}
-                    try:
-                        QtCore.QMetaObject.invokeMethod(self, '_update_wafer_result_list', QtCore.Qt.QueuedConnection)
-                    except Exception:
-                        pass
-                    logging.info(f"âœ… START_LOT loaded {len(summary_from_json)} wafer entries from existing lot summary: {json_candidate}")
-                    break
-
-            if summary_from_json:
-                self._wafer_result_summary = dict(sorted(summary_from_json.items(), key=lambda item: self._wafer_sort_key(item[0], item[1])))
-                self._wafer_result_history = list(self._wafer_result_summary.keys())
-                self._wafer_generation_status = {}
-                try:
-                    QtCore.QMetaObject.invokeMethod(self, '_update_wafer_result_list', QtCore.Qt.QueuedConnection)
-                except Exception:
-                    pass
-                logging.info("START_LOT loaded %s wafer entries from existing lot summary: %s", len(summary_from_json), json_candidate)
-                return True
-
-            # Do not infer/display wafers from folders when there is no lot JSON.
-            self._wafer_result_summary = {}
-            self._wafer_result_history = []
-            self._wafer_generation_status = {}
-            try:
-                QtCore.QMetaObject.invokeMethod(self, '_update_wafer_result_list', QtCore.Qt.QueuedConnection)
-            except Exception:
-                pass
-            logging.info("No lot_summary.json found for lot %s; wafer count table remains hidden until results exist", lot_name)
-            return False
-        except Exception:
-            logging.warning("âš ï¸ Failed to load existing lot summary into die-count table", exc_info=True)
-            return False
-
-    def _format_wafer_display_name(self, wafer_id: object) -> str:
-        """Render a compact wafer label while keeping explicit wafer prefixes like 'W1'."""
-        raw = str(wafer_id or '').strip()
-        if not raw:
-            return '0'
-
-        # Strip a lot prefix like "LOT1.1A.2" or "dq99999.2" to just the wafer suffix "2".
-        if '.' in raw:
-            suffix = raw.rsplit('.', 1)[1].strip()
-            if suffix and suffix.replace('.', '').isdigit():
-                return suffix
-
-        # Preserve labels that are already explicit wafer IDs such as "W1" or "wafer_1".
-        if re.search(r'[A-Za-z]', raw) and re.search(r'\d', raw):
-            return raw
-
-        match = re.search(r'(\d+)$', raw)
-        if match:
-            return match.group(1)
-        return raw
-
-    def _normalize_lot_summary_wafer_item(self, wafer_id: object) -> tuple[str, str | None]:
-        """Return a clean wafer ID and display label, skipping non-wafer entries."""
-        raw = str(wafer_id or '').strip()
-        if not raw:
-            return '', None
-
-        if 'reference drawing' in raw.casefold():
-            return '', None
-
-        if '.' in raw:
-            suffix = raw.rsplit('.', 1)[1].strip()
-            if suffix and suffix.replace('.', '').isdigit():
-                return suffix, suffix
-
-        # Preserve explicit wafer IDs like "W1" or "wafer_1".
-        if re.search(r'[A-Za-z]', raw) and re.search(r'\d', raw):
-            return raw, raw
-
-        # Ignore entries that are plainly the lot name (e.g. 'LOT1.1' or 'LOT1.1A')
-        if re.fullmatch(r'[A-Za-z]+[0-9A-Za-z._-]*', raw) and not re.search(r'\d+$', raw):
-            return '', None
-
-        # If the value ends with a number, use the trailing numeric suffix.
-        match = re.search(r'(\d+)$', raw)
-        if match:
-            return match.group(1), match.group(1)
-        return raw, raw
-
-    def _get_wafer_result_panel_dimensions(self, item_count: int, row_height: int = 28):
-        """Return a dialog height that matches the current content up to the available window capacity."""
-        min_height = 170
-        content_height = 32 + max(item_count, 1) * row_height
-        preferred_height = max(min_height, content_height)
-
-        if self.isVisible() and self.frameGeometry().height() > 0:
-            available_height = max(min_height, self.frameGeometry().height() - 120)
-        else:
-            screen = QtWidgets.QApplication.primaryScreen()
-            available_height = (screen.availableGeometry().height() * 0.7) if screen is not None else 600
-            available_height = max(min_height, available_height)
-
-        fit_height = min(preferred_height, int(available_height))
-        scrollbar_policy = QtCore.Qt.ScrollBarAlwaysOff if content_height <= fit_height else QtCore.Qt.ScrollBarAsNeeded
-        return fit_height, scrollbar_policy
-
-    @QtCore.pyqtSlot()
-    def _read_wafer_t_location_total(self, info: dict | None) -> int:
-        candidate_paths = []
-        try:
-            import inkdot_distance_handler
-            report_handler = inkdot_distance_handler.get_end_lot_handler()
-            report_handler.main_window = self
-            control_map_folder = report_handler._resolve_control_map_report_folder()
-            if control_map_folder:
-                candidate_paths.append(os.path.join(control_map_folder, 'wafer_t_locations.txt'))
-        except Exception:
-            pass
-        path_value = (info or {}).get('path', None)
-        if path_value:
-            candidate_paths.append(path_value)
-            candidate_paths.append(os.path.join(os.path.dirname(path_value), 'wafer_t_locations.txt'))
-        """Read the wafer_total T-location total from the wafer_t_locations.txt file for a summary item."""
-        if not isinstance(info, dict):
-            return 0
-        path_value = str(info.get('path') or '').strip()
-        total_value = info.get('total', info.get('dies'))
-        try:
-            total_value = int(total_value) if total_value is not None else 0
-        except (TypeError, ValueError):
-            total_value = 0
-
-        candidate_paths = []
-        if path_value:
-            candidate_paths.append(path_value)
-            candidate_paths.append(os.path.join(os.path.dirname(path_value), 'wafer_t_locations.txt'))
-        candidate_paths.append(os.path.join(os.path.dirname(path_value), 'wafer_t_locations.txt')) if path_value else None
-
-        seen = set()
-        for candidate in candidate_paths:
-            norm = os.path.normpath(candidate)
-            if not candidate or norm in seen:
-                continue
-            seen.add(norm)
-            if os.path.isfile(candidate):
-                try:
-                    with open(candidate, 'r', encoding='utf-8', errors='ignore') as fh:
-                        for line in fh:
-                            match = re.search(r'#\s*Total\s*T\s*locations\s*:\s*(\d+)', line, flags=re.IGNORECASE)
-                            if match:
-                                return int(match.group(1))
-                except Exception:
-                    continue
-        if total_value > 0:
-            return total_value
-        return 0
-
-    def _wafer_sort_key(self, wafer_id: object, info: dict | None = None):
-        """Prefer active wafer folders before JSON-derived PDPW entries while keeping numeric ordering stable."""
-        key = str(wafer_id or '').strip()
-        trigger = str((info or {}).get('trigger', '') or '').lower()
-        numeric_value = 0
-        if key.isdigit():
-            numeric_value = int(key)
-        elif re.search(r'(\d+)$', key):
-            numeric_value = int(re.search(r'(\d+)$', key).group(1))
-        prefix_rank = 0 if trigger == 'existing_wafer_folder' else 1
-        return (prefix_rank, numeric_value, key)
-
-    @QtCore.pyqtSlot()
-    def _update_wafer_result_list(self):
-        """Render a visible per-wafer result list for the current lot."""
-        try:
-            list_widget = getattr(self, 'wafer_results_list', None)
-            if list_widget is None:
-                return
-            list_widget.clear()
-            ordered = []
-            summary_map = getattr(self, '_wafer_result_summary', {}) or {}
-            for wafer_id, info in sorted(summary_map.items(), key=lambda item: self._wafer_sort_key(item[0], item[1])):
-                ordered.append((wafer_id, info))
-
-            if not ordered:
-                list_widget.setVisible(False)
-                dialog = getattr(self, 'wafer_results_dialog', None)
-                if dialog is not None:
-                    dialog.hide()
-                return
-
-            header_item = QtWidgets.QListWidgetItem("WFR | Good Die Count")
-            header_font = header_item.font()
-            header_font.setBold(True)
-            header_item.setFont(header_font)
-            header_item.setFlags(QtCore.Qt.NoItemFlags)
-            list_widget.addItem(header_item)
-
-            status_map = getattr(self, '_wafer_generation_status', {}) or {}
-            seen_display_names = set()
-            for wafer_id, info in ordered:
-                display_wafer = self._format_wafer_display_name(wafer_id)
-                if display_wafer in seen_display_names:
-                    continue
-                seen_display_names.add(display_wafer)
-
-                pass_total = int(info.get('pass', 0) if isinstance(info, dict) else 0)
-                report_good_die_count = None
-                explicit_pdpw = None
-                if isinstance(info, dict):
-                    try:
-                        explicit_pdpw = int(info.get('pdpw'))
-                    except (TypeError, ValueError):
-                        explicit_pdpw = None
-                total_t_locations = self._read_wafer_t_location_total(info if isinstance(info, dict) else None)
-                if total_t_locations <= 0:
-                    total_t_locations = int(info.get('total', info.get('dies', pass_total)) if isinstance(info, dict) else pass_total)
-                if explicit_pdpw is not None:
-                    pdpw = explicit_pdpw
-                else:
-                    pdpw = max(total_t_locations - pass_total, 0)
-
-                status_text = status_map.get(wafer_id)
-                die_count_path = None
-                if isinstance(info, dict):
-                    wafer_path = str(info.get('path') or '').strip()
-                    if wafer_path:
-                        die_count_path = os.path.join(wafer_path, 'die_count.txt')
-
-                has_complete_report = False
-                if die_count_path and os.path.isfile(die_count_path):
-                    try:
-                        report_keys = set()
-                        report_values = {}
-                        with open(die_count_path, 'r', encoding='utf-8', errors='ignore') as fh:
-                            for raw_line in fh:
-                                line = raw_line.strip()
-                                if '=' in line:
-                                    key, value = line.split('=', 1)
-                                    key = key.strip().upper()
-                                    value = value.strip()
-                                    if key in ('PASS', 'FAIL', 'TOTAL', 'GOOD DIE COUNT'):
-                                        report_keys.add(key)
-                                        report_values[key] = value
-                        has_complete_report = (
-                            {'PASS', 'TOTAL', 'GOOD DIE COUNT'}.issubset(report_keys)
-                            or {'PASS', 'FAIL', 'TOTAL'}.issubset(report_keys)
-                        )
-                        if has_complete_report:
-                            pass_total = int(report_values.get('PASS', '0') or 0)
-                            if 'GOOD DIE COUNT' in report_values:
-                                report_good_die_count = int(report_values['GOOD DIE COUNT'] or 0)
-                                pdpw = report_good_die_count
-                    except (OSError, ValueError):
-                        has_complete_report = False
-
-                has_summary_good_die_count = (
-                    isinstance(info, dict)
-                    and info.get('source') == 'lot_summary.json'
-                    and explicit_pdpw is not None
-                )
-                if status_text:
-                    item_value = '—'
-                elif has_summary_good_die_count:
-                    # The lot JSON is the available completed summary at START_LOT;
-                    # show its value immediately, including a valid count of zero.
-                    item_value = str(pdpw)
-                elif not has_complete_report:
-                    item_value = '—'
-                elif pass_total <= 0:
-                    item_value = 'RERUN WAFER'
-                else:
-                    item_value = str(pdpw)
-
-                if status_text:
-                    item_text = f"⏳ {display_wafer} | {item_value} ({status_text})"
-                elif has_complete_report:
-                    item_text = f"✅ {display_wafer} | {item_value}"
-                else:
-                    item_text = f"{display_wafer} | {item_value}"
-                item = QtWidgets.QListWidgetItem(item_text)
-                list_widget.addItem(item)
-
-            last_lot_status = getattr(self, '_last_lot_json_status', None)
-            if isinstance(last_lot_status, dict):
-                status_state = str(last_lot_status.get('status', 'FAIL')).upper()
-                status_item = QtWidgets.QListWidgetItem(status_state)
-                status_item.setFlags(QtCore.Qt.NoItemFlags)
-                list_widget.addItem(status_item)
-
-            list_widget.setVisible(True)
-            list_widget.scrollToTop()
-            try:
-                scrollbar = list_widget.verticalScrollBar()
-                if scrollbar is not None:
-                    scrollbar.setValue(0)
-            except Exception:
-                pass
-
-            item_count = list_widget.count()
-            row_height = 28
-            fit_height, scrollbar_policy = self._get_wafer_result_panel_dimensions(item_count, row_height)
-            if getattr(self, 'wafer_results_dialog', None) is not None:
-                dialog = self.wafer_results_dialog
-                dialog.setMinimumHeight(170)
-                dialog.setMaximumHeight(16777215)
-                dialog.setMaximumWidth(16777215)
-                dialog.resize(max(dialog.width(), 260), fit_height + 30)
-                dialog.setSizeGripEnabled(True)
-                dialog.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
-                list_widget.setVerticalScrollBarPolicy(scrollbar_policy)
-                list_widget.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-                list_widget.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
-                list_widget.setFixedHeight(max(120, fit_height))
-                list_widget.setMaximumHeight(16777215)
-                list_widget.setMaximumWidth(16777215)
-
-            parent_dialog = getattr(self, 'wafer_results_dialog', None)
-            if parent_dialog is not None:
-                if not parent_dialog.isVisible():
-                    parent_dialog.show()
-                parent_dialog.raise_()
-                parent_dialog.activateWindow()
-                try:
-                    top_left = self.frameGeometry().topLeft()
-                    parent_dialog.move(top_left.x() + 20, top_left.y() + 40)
-                except Exception:
-                    parent_dialog.move(self.geometry().center().x() - parent_dialog.width() // 2,
-                                       self.geometry().center().y() - parent_dialog.height() // 2)
-        except Exception:
-            logging.debug('Failed to update wafer results list', exc_info=True)
-    @QtCore.pyqtSlot(str, str)
-    def _flush_previous_wafer_reports(self, previous_wafer_id: str, trigger: str = 'START_WAFER'):
-        """Generate die_count.txt and wafer_t_locations.txt for the previous wafer when the next wafer/END_LOT arrives."""
-        if not previous_wafer_id:
-            logging.warning("[PREVIOUS_WAFER_FLUSH] No previous wafer ID available; skipping export.")
-            return None
-
-        current_wafer_id = getattr(self, '_wafer_id', None)
-        if current_wafer_id and str(current_wafer_id) == str(previous_wafer_id) and str(trigger).upper() != 'END_LOT':
-            logging.info("[PREVIOUS_WAFER_FLUSH] Skipping export because current wafer and previous wafer are the same: %s", previous_wafer_id)
-            return None
-
-        lot_name = str(getattr(self, '_wafer_lot_name', '') or '').strip()
-        device_name = str(getattr(self, '_wafer_device_name', '') or '').strip()
-        control_map_name = str(getattr(self, '_wafer_control_map_name', '') or '').strip()
-
-        if not lot_name or not device_name or not control_map_name:
-            session_info = getattr(self, 'session_info', None) or {}
-            lot_name = lot_name or str(session_info.get('lot_name', '') or '').strip()
-            device_name = device_name or str(session_info.get('device_name', '') or '').strip()
-            control_map_name = control_map_name or str(session_info.get('control_map_name', '') or '').strip()
-
-        if not lot_name or not device_name or not control_map_name:
-            logging.warning(
-                "[PREVIOUS_WAFER_FLUSH] Missing lot/device/control_map metadata for previous wafer '%s' (lot=%r, device=%r, control_map=%r); cannot generate reports.",
-                previous_wafer_id,
-                lot_name,
-                device_name,
-                control_map_name,
-            )
-            return None
-
-        control_map_for_folder = control_map_name
-        if control_map_for_folder.startswith('FET_'):
-            control_map_for_folder = control_map_for_folder[4:]
-
-        base_folder = RESOLVED.get('tink_dir', 'YOLO_snapshots')
-        expected_folder = os.path.join(base_folder, control_map_for_folder, device_name, lot_name, previous_wafer_id)
-        wafer_folder = expected_folder
-
-        if not os.path.isdir(wafer_folder):
-            session_folder = getattr(self, 'session_info', {}).get('wafer_folder') if isinstance(getattr(self, 'session_info', None), dict) else None
-            candidate_folders = []
-            if session_folder and os.path.basename(session_folder) == str(previous_wafer_id):
-                candidate_folders.append(session_folder)
-
-            candidate_folders.extend([
-                os.path.join(base_folder, control_map_for_folder, device_name, lot_name, previous_wafer_id),
-                os.path.join(base_folder, device_name, lot_name, control_map_for_folder, previous_wafer_id),
-                os.path.join(base_folder, lot_name, device_name, control_map_for_folder, previous_wafer_id),
-                os.path.join(base_folder, lot_name, control_map_for_folder, device_name, previous_wafer_id),
-                os.path.join(base_folder, control_map_for_folder, lot_name, device_name, previous_wafer_id),
-            ])
-
-            seen = set()
-            for candidate in candidate_folders:
-                normalized = os.path.normcase(os.path.normpath(candidate))
-                if normalized not in seen:
-                    seen.add(normalized)
-                    if os.path.isdir(candidate):
-                        wafer_folder = candidate
-                        break
-            else:
-                for root, dirs, _files in os.walk(base_folder):
-                    if os.path.basename(root) == str(previous_wafer_id):
-                        wafer_folder = root
-                        break
-                if not os.path.isdir(wafer_folder):
-                    logging.warning(
-                        "[PREVIOUS_WAFER_FLUSH] Wafer folder for previous wafer '%s' not found at expected path: %s",
-                        previous_wafer_id,
-                        expected_folder,
-                    )
-                    return None
-
-        try:
-            import inkdot_distance_handler
-            end_lot_handler = inkdot_distance_handler.get_end_lot_handler()
-            end_lot_handler.main_window = self
-        except Exception as e:
-            logging.warning(f"[PREVIOUS_WAFER_FLUSH] Could not initialize end_lot_handler: {e}")
-            return None
-
-        # Ensure status map exists
-        if not hasattr(self, '_wafer_generation_status'):
-            self._wafer_generation_status = {}
-        self._wafer_generation_status[previous_wafer_id] = "Counting Inked Dies"
-        if not isinstance(getattr(self, '_wafer_result_summary', None), dict):
-            self._wafer_result_summary = {}
-        if not isinstance(getattr(self, '_wafer_result_history', None), list):
-            self._wafer_result_history = []
-        summary_row = dict(self._wafer_result_summary.get(previous_wafer_id) or {})
-        summary_row.setdefault('pass', 0)
-        summary_row.setdefault('fail', 0)
-        summary_row.setdefault('total', 0)
-        summary_row['path'] = wafer_folder
-        summary_row['trigger'] = trigger
-        self._wafer_result_summary[previous_wafer_id] = summary_row
-        if previous_wafer_id not in self._wafer_result_history:
-            self._wafer_result_history.append(previous_wafer_id)
-        # Show the previous wafer's progress as soon as the next START_WAFER
-        # arrives; the worker replaces this row with the completed Good Die Count.
-        self._update_wafer_result_list()
-        self.show_end_lot_loading(
-            f"Counting completed wafer {previous_wafer_id}. Please keep the application open.",
-            0
-        )
-
-        # Run export and report generation in background thread to avoid blocking UI
-        def _worker_generate():
-            try:
-                QtCore.QMetaObject.invokeMethod(self, '_update_wafer_result_list', QtCore.Qt.QueuedConnection)
-
-                t_report_path = None
-                try:
-                    t_report_path = end_lot_handler._export_t_locations_for_context(wafer_folder)
-                except Exception as ex:
-                    logging.exception(f"[PREVIOUS_WAFER_FLUSH] Failed exporting T-locations for {previous_wafer_id}: {ex}")
-
-                QtCore.QMetaObject.invokeMethod(self, '_update_wafer_result_list', QtCore.Qt.QueuedConnection)
-                QtCore.QMetaObject.invokeMethod(
-                    self,
-                    'update_end_lot_loading',
-                    QtCore.Qt.QueuedConnection,
-                    QtCore.Q_ARG(str, f"Counting completed wafer {previous_wafer_id}. Please keep the application open."),
-                    QtCore.Q_ARG(int, 60)
-                )
-
-                die_count_path = None
-                try:
-                    die_count_path = end_lot_handler._write_die_count_report(wafer_folder, t_report_path) if t_report_path else None
-                except Exception as ex:
-                    logging.exception(f"[PREVIOUS_WAFER_FLUSH] Failed writing die_count for {previous_wafer_id}: {ex}")
-
-                if not die_count_path:
-                    QtCore.QMetaObject.invokeMethod(
-                        self,
-                        'update_end_lot_loading',
-                        QtCore.Qt.QueuedConnection,
-                        QtCore.Q_ARG(str, f"Could not finish counting wafer {previous_wafer_id}. Check the log."),
-                        QtCore.Q_ARG(int, 100)
-                    )
-                    logging.warning(
-                        "[PREVIOUS_WAFER_FLUSH] FAILED: previous wafer '%s' generated T-locations='%s' but die_count.txt was not created in '%s'",
-                        previous_wafer_id,
-                        t_report_path,
-                        wafer_folder,
-                    )
-                    # ensure status cleared
-                    self._wafer_generation_status.pop(previous_wafer_id, None)
-                    QtCore.QMetaObject.invokeMethod(self, '_update_wafer_result_list', QtCore.Qt.QueuedConnection)
-                    return
-
-                # Persist the freshly counted wafer immediately, not only at END_LOT.
-                json_updated = False
-                try:
-                    lot_summary_path = end_lot_handler._write_lot_summary_json(
-                        wafer_folder=wafer_folder,
-                        lot_name=lot_name,
-                        send_to_api=False,
-                    )
-                    json_updated = bool(lot_summary_path)
-                    if not json_updated:
-                        logging.error("[PREVIOUS_WAFER_FLUSH] Could not update lot_summary.json after recount: %s", wafer_folder)
-                except Exception:
-                    logging.exception("[PREVIOUS_WAFER_FLUSH] Failed updating lot_summary.json after recount")
-
-                # Update the visible row with the newly counted Good Die Count.
-                try:
-                    summary = self._parse_die_count_summary(die_count_path)
-                    report_totals = end_lot_handler._read_wafer_report_totals(wafer_folder)
-                    total_t_locations = int(report_totals.get('t_total') or report_totals.get('total') or 0)
-                    summary['pdpw'] = max(total_t_locations - int(summary.get('pass', 0) or 0), 0)
-                    summary['path'] = wafer_folder
-                    summary['trigger'] = trigger
-                    self._wafer_result_summary[previous_wafer_id] = summary
-                    if previous_wafer_id not in self._wafer_result_history:
-                        self._wafer_result_history.append(previous_wafer_id)
-                except Exception:
-                    logging.exception("[PREVIOUS_WAFER_FLUSH] Failed to parse or record die count summary")
-
-                # Mark generation complete and update UI
-                self._wafer_generation_status.pop(previous_wafer_id, None)
-                QtCore.QMetaObject.invokeMethod(self, '_update_wafer_result_list', QtCore.Qt.QueuedConnection)
-                QtCore.QMetaObject.invokeMethod(
-                    self,
-                    'update_end_lot_loading',
-                    QtCore.Qt.QueuedConnection,
-                    QtCore.Q_ARG(
-                        str,
-                        f"Wafer {previous_wafer_id} count and JSON update complete. You may continue."
-                        if json_updated else
-                        f"Wafer {previous_wafer_id} count complete, but JSON update failed. Check the log."
-                    ),
-                    QtCore.Q_ARG(int, 100)
-                )
-                logging.info(
-                    "[PREVIOUS_WAFER_FLUSH] SUCCESS: previous wafer '%s' generated both files in '%s' | die_count='%s' | wafer_t_locations='%s' | trigger=%s",
-                    previous_wafer_id,
-                    wafer_folder,
-                    die_count_path,
-                    t_report_path,
-                    trigger,
-                )
-
-            except Exception:
-                logging.exception("[PREVIOUS_WAFER_FLUSH] Unexpected counting error for wafer %s", previous_wafer_id)
-                QtCore.QMetaObject.invokeMethod(
-                    self,
-                    'update_end_lot_loading',
-                    QtCore.Qt.QueuedConnection,
-                    QtCore.Q_ARG(str, f"Counting wafer {previous_wafer_id} failed. Check the log."),
-                    QtCore.Q_ARG(int, 100)
-                )
-            finally:
-                self._wafer_generation_status.pop(previous_wafer_id, None)
-                try:
-                    QtCore.QMetaObject.invokeMethod(self, '_update_wafer_result_list', QtCore.Qt.QueuedConnection)
-                except Exception:
-                    pass
-                try:
-                    QtCore.QMetaObject.invokeMethod(self, 'hide_end_lot_loading', QtCore.Qt.QueuedConnection)
-                except Exception:
-                    pass
-
-        th = threading.Thread(target=_worker_generate, daemon=True)
-        th.start()
-        return wafer_folder
-
     def _update_lot_summary(self, lot_folder: str, wafer_id: str, result_name: str):
         try:
             # Aggregate per-wafer numeric totals by reading each wafer's wafer_summary.txt
             if not lot_folder or not os.path.isdir(lot_folder):
                 return
-
-            lot_id = str(getattr(self, '_wafer_lot_name', '') or '').strip() or os.path.basename(lot_folder)
-
-            def format_wafer_label(wafer_key: str) -> str:
-                raw_key = str(wafer_key or '').strip()
-                if not raw_key:
-                    return lot_id
-                if lot_id and not raw_key.startswith(f"{lot_id}."):
-                    return f"{lot_id}.{raw_key}"
-                return raw_key
 
             wafer_totals = {}
 
@@ -6427,12 +4872,12 @@ class MainWindow(QtWidgets.QWidget):
                 f.write('# WAFER_ID PASS FAIL IGNORED TOTAL\n')
                 for wafer_key in sorted(wafer_totals.keys()):
                     p, fa, ig = wafer_totals[wafer_key]
-                    f.write(f"{format_wafer_label(wafer_key)} {p} {fa} {ig} {p+fa+ig}\n")
+                    f.write(f"{wafer_key} {p} {fa} {ig} {p+fa+ig}\n")
                 f.write('\n')
                 f.write(f"# TOTAL PASS={total_pass} FAIL={total_fail} IGNORED={total_ignored} TOTAL={total_all}\n")
 
         except Exception as e:
-            logging.exception(f"âŒ Failed to update lot summary: {e}")
+            logging.exception(f"❌ Failed to update lot summary: {e}")
 
     def _update_inspection_summaries(self, wafer_folder: str, pos_str: str, result_u: str, command_type: str, filename: str = 'N/A', pass_count=None, fail_count=None, ignored_count=None):
         try:
@@ -6453,187 +4898,7 @@ class MainWindow(QtWidgets.QWidget):
             # CMAP visualizations is maintained by recording each CMAP save
             # (performed by `_save_cmap_visualization_to_lot`). Nothing to do here.
         except Exception as e:
-            logging.exception(f"âŒ Failed to update inspection summaries: {e}")
-
-    def _write_live_location_count_file(self, image_path: str | None = None, frame=None):
-        """Write the current live pass/fail location state for the saved image.
-
-        RAW_* reflects the actual detected green/red cells currently visible.
-        COUNTED_* reflects the same set filtered by the current T-location list.
-
-        This can run before the image file exists. In that case, the caller can
-        pass the live frame and the target path will be inferred from the active
-        inspection position.
-        """
-        try:
-            if not image_path and frame is None:
-                return
-
-            if frame is not None and image_path is None:
-                image_path = self._resolve_live_target_path_for_frame()
-            if not image_path:
-                return
-
-            raw_pass = set()
-            raw_fail = set()
-
-            def _base_grid_position() -> tuple[int, int] | None:
-                insp_location = getattr(self, '_current_insp_location', None) or ''
-                start_pos = self._parse_inspection_pos(insp_location)
-                if start_pos:
-                    return start_pos
-
-                base_name = os.path.splitext(os.path.basename(image_path))[0]
-                match = re.match(r'^X(-?\d+)Y(-?\d+)$', base_name, re.IGNORECASE)
-                if match:
-                    try:
-                        return (int(match.group(1)), int(match.group(2)))
-                    except ValueError:
-                        return None
-                return None
-
-            def _loc_for_grid(col_idx: int, row_idx: int) -> str:
-                start_pos = _base_grid_position()
-                if start_pos:
-                    start_col, start_row = start_pos
-                    return f"X{start_col + col_idx}Y{start_row + row_idx}"
-                return f"X{col_idx}Y{row_idx}"
-
-            box_states = getattr(self, '_last_displayed_box_states', {}) or {}
-            grid_boxes = getattr(self, '_last_grid_cells', []) or []
-
-            if not box_states and not grid_boxes:
-                return
-            if grid_boxes and box_states and any(state == 'ignore' for state in box_states.values()) and len(box_states) < len(grid_boxes):
-                return
-
-            # DEBUG: log current in-memory state to help diagnose mismatches
-            try:
-                logging.debug(
-                    "[LIVE_LOCATION_DEBUG] image_path=%s box_states_count=%d grid_boxes_count=%d",
-                    image_path,
-                    len(box_states),
-                    len(grid_boxes),
-                )
-                if box_states:
-                    # log up to first 20 entries for readability
-                    sample = list(box_states.items())[:20]
-                    logging.debug("[LIVE_LOCATION_DEBUG] box_states_sample=%s", sample)
-            except Exception:
-                pass
-
-            # Use the final processed box states from the UI as the source of truth.
-            # We do not read the saved image here. The first box is anchored to the
-            # image filename or inspection POS, and the rest are assigned by the box
-            # grid layout (left/top coordinate spacing), which matches how the grid was
-            # generated in the app.
-            if box_states:
-                for (col_idx, row_idx), state in box_states.items():
-                    try:
-                        loc = _loc_for_grid(col_idx, row_idx)
-                        if state == 'pass':
-                            raw_pass.add(loc)
-                        elif state == 'fail':
-                            raw_fail.add(loc)
-                    except Exception:
-                        continue
-
-            if not raw_pass and not raw_fail and box_states:
-                for (col_idx, row_idx), state in box_states.items():
-                    loc = _loc_for_grid(col_idx, row_idx)
-                    if state == 'pass':
-                        raw_pass.add(loc)
-                    elif state == 'fail':
-                        raw_fail.add(loc)
-
-            wafer_folder = self._resolve_current_wafer_folder()
-            allowed = None
-            t_report = None
-            if wafer_folder and os.path.isdir(wafer_folder):
-                t_report = os.path.join(wafer_folder, 'wafer_t_locations.txt')
-                if os.path.exists(t_report):
-                    try:
-                        allowed = set()
-                        with open(t_report, 'r', encoding='utf-8', errors='ignore') as report:
-                            for line in report:
-                                match = re.fullmatch(
-                                    r'X(-?\d+)Y(-?\d+)', line.strip(), re.IGNORECASE
-                                )
-                                if match:
-                                    allowed.add(
-                                        f'X{int(match.group(1))}Y{int(match.group(2))}'
-                                    )
-                    except OSError:
-                        # The report exists, so do not count locations when it
-                        # cannot be read; failing open would include non-T sites.
-                        logging.exception(
-                            'Failed to read wafer T-location report: %s', t_report
-                        )
-                        allowed = set()
-
-            counted_pass = sorted(raw_pass if allowed is None else (raw_pass & set(allowed)))
-            counted_fail = sorted(raw_fail if allowed is None else (raw_fail & set(allowed)))
-
-            all_locations = set()
-            if box_states:
-                for (col_idx, row_idx) in box_states:
-                    all_locations.add(_loc_for_grid(col_idx, row_idx))
-            elif grid_boxes:
-                cols = max(1, len(set(bx for bx, _, _, _ in grid_boxes)))
-                for idx, _ in enumerate(grid_boxes):
-                    col_idx = idx % cols
-                    row_idx = idx // cols
-                    all_locations.add(_loc_for_grid(col_idx, row_idx))
-
-            all_locations = sorted(all_locations)
-
-            img_dir = os.path.dirname(image_path) or '.'
-            img_name = os.path.splitext(os.path.basename(image_path))[0]
-            sidecar_path = os.path.join(img_dir, f"{img_name}.location_count.file")
-            os.makedirs(img_dir, exist_ok=True)
-
-            report_lines = [
-                f"# Location count for image: {os.path.basename(image_path)}",
-                f"# Generated at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-                f"RAW_PASS={len(raw_pass)}",
-                f"RAW_PASS_LOCATIONS={','.join(sorted(raw_pass)) if raw_pass else 'NONE'}",
-                f"COUNTED_PASS={len(counted_pass)}",
-                f"COUNTED_PASS_LOCATIONS={','.join(counted_pass) if counted_pass else 'NONE'}",
-                f"ALL_LOCATIONS={','.join(all_locations) if all_locations else 'NONE'}",
-            ]
-            if raw_fail:
-                report_lines.extend([
-                    f"RAW_FAIL={len(raw_fail)}",
-                    f"RAW_FAIL_LOCATIONS={','.join(sorted(raw_fail))}",
-                ])
-            if counted_fail:
-                report_lines.extend([
-                    f"COUNTED_FAIL={len(counted_fail)}",
-                    f"COUNTED_FAIL_LOCATIONS={','.join(counted_fail)}",
-                ])
-
-            # Preserve an existing sidecar created earlier; do not overwrite the first-write.
-            if os.path.exists(sidecar_path):
-                logging.info(f"Preserving existing sidecar (not overwriting): {sidecar_path}")
-            else:
-                with open(sidecar_path, 'w', encoding='utf-8') as f:
-                    f.write("\n".join(report_lines) + "\n")
-        except Exception:
-            logging.exception("Failed to write live location_count sidecar")
-
-    def _resolve_live_target_path_for_frame(self):
-        """Infer the target image path for a live frame before the image is saved."""
-        try:
-            pos = (getattr(self, '_current_insp_location', '') or '').strip().upper()
-            if not pos:
-                pos = (getattr(self, '_inspection_pos', '') or '').strip().upper()
-            if pos:
-                base_dir = self._resolve_current_wafer_folder() or os.getcwd()
-                if os.path.isdir(base_dir):
-                    return os.path.join(base_dir, f"{pos}.png")
-            return None
-        except Exception:
-            return None
+            logging.exception(f"❌ Failed to update inspection summaries: {e}")
 
     @QtCore.pyqtSlot(str, str, str, object)
     def _handle_inspection_result(self, inst_name: str, pos: str, result: str, frame):
@@ -6655,21 +4920,18 @@ class MainWindow(QtWidgets.QWidget):
             # For IDC (Die Count) mode, SKIP marking - keep red boxes red even on PASS
             if result_u == 'P' and not is_die_count_mode:
                 self._mark_cmap_position_tested(pos)
-
-            if is_die_count_mode:
-                self._apply_inspection_result_to_die_count_boxes(result_u, pos)
             
             # Change B and P color markers to T at INSP location (for location-related cells)
             if pos:
                 self._change_bp_markers_to_t_at_insp_location(pos)
 
             if frame is None:
-                logging.warning(f"âš ï¸ Cannot handle {inst_name} result={result_u}: frame is None")
+                logging.warning(f"⚠️ Cannot handle {inst_name} result={result_u}: frame is None")
                 return
 
             wafer_folder = self._resolve_current_wafer_folder()
             if not wafer_folder:
-                logging.warning(f"âš ï¸ Cannot handle {inst_name} result={result_u}: wafer_folder unavailable")
+                logging.warning(f"⚠️ Cannot handle {inst_name} result={result_u}: wafer_folder unavailable")
                 return
 
             save_image = self._prepare_inspection_save_image(frame, None)
@@ -6697,7 +4959,7 @@ class MainWindow(QtWidgets.QWidget):
             # - Only Die Count keeps PASS artifacts (thumbnail + save).
             if result_u == 'P' and not is_die_count_mode:
                 self._update_inspection_summaries(wafer_folder, pos, result_u, inst_name, 'N/A')
-                logging.info(f"âœ… {inst_name} RESULT=P in IDI mode: no popup, no save/thumbnail")
+                logging.info(f"✅ {inst_name} RESULT=P in IDI mode: no popup, no save/thumbnail")
                 self._reset_etx_state()
                 self._inspection_pos = ''
                 return
@@ -6724,10 +4986,6 @@ class MainWindow(QtWidgets.QWidget):
                 async_save=async_save,
             )
 
-            # The sidecar is generated before the file save so it reflects the
-            # currently visible box state immediately as the inspection result is
-            # processed.
-
             # Ensure summaries are updated for every inspection result.
             self._update_inspection_summaries(wafer_folder, pos, result_u, inst_name, filename if filename else 'N/A')
 
@@ -6745,16 +5003,16 @@ class MainWindow(QtWidgets.QWidget):
                     except Exception:
                         pass
             except Exception as thumb_ex:
-                logging.warning(f"âš ï¸ Failed to add thumbnail for {inst_name} result={result_u}: {thumb_ex}")
+                logging.warning(f"⚠️ Failed to add thumbnail for {inst_name} result={result_u}: {thumb_ex}")
 
             if success:
                 if async_save:
-                    logging.info(f"âœ… {inst_name} RESULT={result_u} image queued for save: {subfolder}/{filename}")
+                    logging.info(f"✅ {inst_name} RESULT={result_u} image queued for save: {subfolder}/{filename}")
                 else:
-                    logging.info(f"âœ… {inst_name} RESULT={result_u} image saved to {subfolder}/{filename}")
+                    logging.info(f"✅ {inst_name} RESULT={result_u} image saved to {subfolder}/{filename}")
                 logging.info(f"   Full path: {full_path}")
             else:
-                logging.warning(f"âš ï¸ Failed to save {inst_name} RESULT={result_u} image")
+                logging.warning(f"⚠️ Failed to save {inst_name} RESULT={result_u} image")
 
             if result_u == 'F':
                 if not is_die_count_mode:
@@ -6768,7 +5026,7 @@ class MainWindow(QtWidgets.QWidget):
             self._inspection_pos = ''
 
         except Exception as e:
-            logging.exception(f"âŒ Error handling {inst_name} inspection result: {e}")
+            logging.exception(f"❌ Error handling {inst_name} inspection result: {e}")
         finally:
             # After each INSP command response in Die Count mode, clear
             # temporary per-cell PASS/FAIL states so the next frame redraws
@@ -6776,33 +5034,12 @@ class MainWindow(QtWidgets.QWidget):
             try:
                 current_mode = str(getattr(self, '_current_inspection_mode', 'IDI') or 'IDI').strip()
                 if current_mode == 'Die Count':
-                    # Keep the inspection-result box colors visible after each INSP command.
+                    self._die_count_greyscale_results = {}
+                    # Clear transient INSP location state, but do not force an immediate grid redraw.
                     self._current_insp_location = None
                     self._inspection_pos = ''
             except Exception:
                 pass
-
-    def _apply_inspection_result_to_die_count_boxes(self, result: str, pos: str | None = None):
-        """Persist an inspection PASS/FAIL result as the visual state for Die Count boxes."""
-        try:
-            current_mode = str(getattr(self, '_current_inspection_mode', 'IDI') or 'IDI').strip()
-            if current_mode != 'Die Count':
-                return
-
-            state = classify_inspection_box_state(result)
-            grid_cells = list(getattr(self, '_last_grid_cells', []) or [])
-            if not grid_cells:
-                self._die_count_inspection_result_states = {}
-                return
-
-            self._die_count_inspection_result_states = {
-                idx: state for idx in range(len(grid_cells))
-            }
-            self._last_inspection_box_state = state
-            self._last_inspection_box_state_pos = pos or ''
-            logging.debug(f"ðŸ§­ Applied Die Count inspection state {state} to {len(grid_cells)} boxes at {pos or '-'}")
-        except Exception:
-            logging.debug("Failed to apply inspection box state", exc_info=True)
 
     @QtCore.pyqtSlot(str, str, object)
     def _handle_inspection_failure(self, inst_name: str, pos: str, frame):
@@ -6811,11 +5048,6 @@ class MainWindow(QtWidgets.QWidget):
         
     def __init__(self, splash: QtWidgets.QDialog | None = None):
         super().__init__()
-        self.signal_show_start_lot_map_error.connect(self._on_signal_show_start_lot_map_error)
-        self.signal_show_end_lot_payload_preview.connect(
-            self.show_end_lot_payload_preview,
-            QtCore.Qt.BlockingQueuedConnection,
-        )
         # Optional splash dialog shown during startup. Close when ready.
         self._splash = splash
         
@@ -6826,12 +5058,8 @@ class MainWindow(QtWidgets.QWidget):
         
         # Initialize accumulated INSP marks cache (in-memory only)
         self._accumulated_insp_marks = set()  # Set of (col, row) tuples from all INSP commands
-
-        # By default, hide the interactive inspection review dialog; set
-        # `self._inspection_review_dialog_enabled = True` to re-enable it.
-        self._inspection_review_dialog_enabled = False
         
-        self._blink_timer = QtCore.QTimer(self) 
+        self._blink_timer = QtCore.QTimer(self)
         self._blink_timer.setInterval(500)  # ms
         self._blink_timer.timeout.connect(self._toggle_warning_blink)
         self._blink_visible = True
@@ -6839,7 +5067,7 @@ class MainWindow(QtWidgets.QWidget):
         self.frame_id = 0
         self.last_stop_frame_id = None
 
-        self.setWindowTitle(f"Die_Count_System_{TINK_ID}.02")
+        self.setWindowTitle(f"Inking_Detection_System_{TINK_ID}.08")
         self.resize(1400, 900)
 
         self.view_zoom = 1.0
@@ -6858,14 +5086,9 @@ class MainWindow(QtWidgets.QWidget):
         self._saved_ref_box1 = None
         self._saved_ref_box2 = None
         self._saved_ref_box3 = None
-        self._alignment_box = None
-        self._alignment_box_draw_mode = False
         self._first_wafer_session_complete = False  # Flag: track if first wafer session completed
         self.ref_draw_mode = False
         self.ref_draw_target = 1
-        self._roi_box = None
-        self._roi_draw_mode = False
-        self._roi_dragging = None
         
         # IDC mode: track current inspection location for XY labels on boxes
         self._current_insp_location = None  # e.g., "X9Y6"
@@ -6888,7 +5111,7 @@ class MainWindow(QtWidgets.QWidget):
  
         self._hide_prev_grid = False
 
-        # âœ… Ref box red highlight: turns red for 3 seconds when inspection fails
+        # ✅ Ref box red highlight: turns red for 3 seconds when inspection fails
         self._ref_box_turn_red = False
         self._ref_box_red_timer = QtCore.QTimer(self)
         self._ref_box_red_timer.setSingleShot(True)
@@ -6934,7 +5157,6 @@ class MainWindow(QtWidgets.QWidget):
         self._pending_display_frame = None  # Frame to display when _display_pending_frame() is called
         self._last_die_count_pass_boxes = 0
         self._last_die_count_fail_boxes = 0
-        self._die_count_inspection_result_states = {}
         self._pending_force_pass_inkdot_distance = False
 
         self.session_info = None
@@ -6953,14 +5175,10 @@ class MainWindow(QtWidgets.QWidget):
         self._wafer_session_ready = False  # True only after START_WAFER succeeds
         self._start_wafer_count_by_lot = {}  # Count successful START_WAFER commands per lot for second-event export
         self._seen_wafer_ids_by_lot = {}  # Track seen wafer IDs within each lot for reink detection
-        self._wafer_result_summary = {}  # wafer_id -> {'pass': int, 'fail': int, 'path': str, 'trigger': str}
-        self._wafer_result_history = []  # ordered history of wafer results for UI list
-        self._wafer_generation_status = {}  # wafer_id -> progress text during report generation
-        self._end_lot_counting_active = False
         self._reink_mode_active = False
         self._pending_start_wafer_snapshot = False  # Take snapshot on first INSP_TEST or INSP_SKIP after START_WAFER
         self._idi_lot_active = False  # True after START_LOT in IDI mode; blocks mode switching until END_LOT
-        self._current_inspection_mode = 'Die Count'
+        self._current_inspection_mode = 'IDI'
         
         # Detection state for inspection commands (INSP_TEST, INSP_SKIP)
         self._last_detection_violations = None  # Store violations from last detection
@@ -7030,7 +5248,7 @@ class MainWindow(QtWidgets.QWidget):
         self.timer = QtCore.QTimer()
         self.timer.timeout.connect(self._on_update_frame)
         self.timer.start(0)
-        logging.info("ðŸ“º [MainWindow] Frame update timer started (0ms interval - runs as fast as possible)")
+        logging.info("📺 [MainWindow] Frame update timer started (0ms interval - runs as fast as possible)")
 
         self._continue_countdown_timer = QtCore.QTimer()
         self._continue_countdown_timer.setInterval(1000)
@@ -7071,7 +5289,7 @@ class MainWindow(QtWidgets.QWidget):
                 pass
             self._update_network_status_labels()
         else:
-            logging.info("â¸ï¸ Network server disabled in config")
+            logging.info("⏸️ Network server disabled in config")
             self._update_network_status_labels()
 
         self._last_display_frame = None
@@ -7122,6 +5340,19 @@ class MainWindow(QtWidgets.QWidget):
             
             # Display GPU/device info immediately after UI is fully loaded
             self._refresh_gpu_device_info()
+            # If Die Count mode, prompt for control map now (once)
+            try:
+                if getattr(self, '_current_inspection_mode', None) == 'Die Count' and not getattr(self, '_startup_prompted_for_control_map', False):
+                    self._startup_prompted_for_control_map = True
+                    try:
+                        QtCore.QTimer.singleShot(0, self.prompt_for_control_map_name)
+                    except Exception:
+                        try:
+                            self.prompt_for_control_map_name()
+                        except Exception:
+                            logging.exception('Failed to prompt for control map after UI ready')
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -7191,7 +5422,7 @@ class MainWindow(QtWidgets.QWidget):
         self.force_pass_inkdot_btn.setFixedSize(120, 36)
         self.force_pass_inkdot_btn.setToolTip("Click to force the next INKDOT_DISTANCE response to ECD=0, ETX=1")
         self.force_pass_inkdot_btn.clicked.connect(self._on_force_pass_inkdot_distance_clicked)
-        self.force_pass_inkdot_btn.hide()  # âœ… Add this line
+        self.force_pass_inkdot_btn.hide()  # ✅ Add this line
         self.force_pass_inkdot_btn.setStyleSheet("""
             QPushButton {
                 background-color: #ffffff;
@@ -7220,7 +5451,6 @@ class MainWindow(QtWidgets.QWidget):
             }
         """)
         self.network_info_lbl.setFixedHeight(36)
-        self.network_info_lbl.setVisible(False)
 
         self.network_status_lbl = QtWidgets.QLabel("Disconnected")
         self.network_status_lbl.setStyleSheet("""
@@ -7234,7 +5464,6 @@ class MainWindow(QtWidgets.QWidget):
             }
         """)
         self.network_status_lbl.setFixedHeight(36)
-        self.network_status_lbl.setVisible(False)
 
         self.zoom_reset_btn = QtWidgets.QPushButton("Reset")
         self.zoom_reset_btn.setFixedHeight(36)
@@ -7259,70 +5488,29 @@ class MainWindow(QtWidgets.QWidget):
             QPushButton:checked { background-color: #ff7f00; }
         """)
 
-        self.idc_confirm_btn = QtWidgets.QPushButton("Generate cmap")
-        self.idc_confirm_btn.setEnabled(False)
-        self.idc_confirm_btn.setVisible(False)
-        self.idc_confirm_btn.setFixedHeight(36)
-        self.idc_confirm_btn.clicked.connect(self._on_idc_confirm_btn_clicked)
-
-        self.track_in_btn = QtWidgets.QPushButton("Track In")
-        self.track_in_btn.setVisible(False)
-        self.track_in_btn.setFixedHeight(36)
-        self.track_in_btn.setToolTip("Enter a new control map and draw its reference boxes")
-        self.track_in_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #198754;
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 6px 12px;
-                font-weight: bold;
-            }
-            QPushButton:hover { background-color: #157347; }
-            QPushButton:pressed { background-color: #146c43; }
-        """)
-        self.track_in_btn.clicked.connect(self._on_track_in_clicked)
-
-        self.ref_reset_btn = QtWidgets.QPushButton("Reset")
-        self.ref_reset_btn.setToolTip("Clear current reference boxes and re-enter ROI drawing")
-        self.ref_reset_btn.setFixedHeight(36)
-        self.ref_reset_btn.setVisible(False)
-        self.ref_reset_btn.setStyleSheet("""
-            QPushButton {
-                background-color: #dc3545;
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 6px 12px;
-                font-weight: bold;
-            }
-            QPushButton:hover { background-color: #c82333; }
-            QPushButton:pressed { background-color: #b21f2d; }
-        """)
-        self.ref_reset_btn.clicked.connect(self._reset_reference_and_overlay_state)
-
-        self.pdpw_lbl = QtWidgets.QLabel("PDPW: -")
-        self.pdpw_lbl.setFixedHeight(36)
-        self.pdpw_lbl.setStyleSheet("color: #0066cc; font-weight: bold; padding: 0 4px;")
-        self.pdpw_lbl.setVisible(False)
-
         top_row.addWidget(self.top_continue_btn)
         top_row.addWidget(self.fullscreen_btn)
         top_row.addWidget(self.force_pass_inkdot_btn)
-        top_row.addWidget(self.track_in_btn)
-        top_row.addWidget(self.idc_confirm_btn)
-        top_row.addWidget(self.ref_reset_btn)
-        top_row.addWidget(self.pdpw_lbl)
         top_row.addWidget(self.network_info_lbl)
         top_row.addWidget(self.network_status_lbl)
         
-        camera_lbl = QtWidgets.QLabel("")
-        camera_lbl.setVisible(False)
+        # Camera dropdown selector
+        camera_lbl = QtWidgets.QLabel("Camera:")
+        camera_lbl.setStyleSheet("color: #333; font-weight: bold; font-size: 11px;")
+        self.camera_selector = QtWidgets.QComboBox()
+        self.camera_selector.setStyleSheet("QComboBox { padding: 2px; font-size: 10px; min-width: 120px; }")
+        self.camera_selector.addItem("OpenCV (Default)")
+        self.camera_selector.addItem("Baumer Camera")
+        current_backend = str(self._get_camera_config().get("backend", "opencv")).lower()
+        if current_backend == "baumer":
+            self.camera_selector.setCurrentIndex(1)
+        self.camera_selector.currentIndexChanged.connect(self._on_camera_backend_changed)
 
         mode_layout = QtWidgets.QHBoxLayout()
         mode_layout.setContentsMargins(0, 0, 0, 0)
         mode_layout.setSpacing(6)
         mode_layout.addWidget(camera_lbl)
+        mode_layout.addWidget(self.camera_selector)
         self.reink_mode_lbl = QtWidgets.QLabel("")
         self.reink_mode_lbl.setStyleSheet(
             "color: #b71c1c; font-weight: bold; font-size: 11px; "
@@ -7341,7 +5529,7 @@ class MainWindow(QtWidgets.QWidget):
         status_row.setSpacing(10)
 
         self.model_status_lbl = QtWidgets.QLabel("Model: Not loaded")
-        self.ref_lbl = QtWidgets.QLabel("Reference: Not set")
+        self.ref_lbl = QtWidgets.QLabel("Ref: Not set")
 
         # Info: Inkdot Position label (shown in IDI mode next to Ref state)
         # Create label here so other components can update it (ReferenceDrawingDialog, handlers)
@@ -7371,14 +5559,9 @@ class MainWindow(QtWidgets.QWidget):
         self.info_wafer_lbl.setStyleSheet(info_style)
 
         self.blur_lbl = QtWidgets.QLabel("Blur: N/A")
-        self.blur_lbl.setStyleSheet("color: #1a73e8; font-weight: bold;")
         self.fps_lbl = QtWidgets.QLabel("FPS:0")
-        self.fps_lbl.setStyleSheet("font-weight: bold;")
         self.status_gpu_lbl = QtWidgets.QLabel("GPU: -")
         self.status_gpu_lbl.setStyleSheet("color: #0066cc; font-weight: bold;")
-        self.idc_die_count_status_lbl = QtWidgets.QLabel("WXH: -")
-        self.idc_die_count_status_lbl.setStyleSheet("color: #0066cc; font-weight: bold;")
-        self.idc_die_count_status_lbl.setVisible(False)
 
         status_row.addWidget(self.model_status_lbl)
         status_row.addWidget(self.ref_lbl)
@@ -7387,63 +5570,12 @@ class MainWindow(QtWidgets.QWidget):
         status_row.addWidget(self.info_device_lbl)
         status_row.addWidget(self.info_lot_lbl)
         status_row.addWidget(self.info_wafer_lbl)
-        status_row.addWidget(self.idc_die_count_status_lbl)
         status_row.addStretch(1)
         status_row.addWidget(self.status_gpu_lbl)
         status_row.addWidget(self.blur_lbl)
         status_row.addWidget(self.fps_lbl)
 
         self._main_layout.addWidget(self.status_bar)
-
-        self.wafer_results_dialog = DraggableDialog(self)
-        self.wafer_results_dialog.setObjectName("waferResultsDialog")
-        self.wafer_results_dialog.resize(260, 220)
-        self.wafer_results_dialog.setMinimumWidth(180)
-        self.wafer_results_dialog.setMinimumHeight(160)
-        self.wafer_results_dialog.setMaximumSize(16777215, 16777215)
-        self.wafer_results_dialog.setSizeGripEnabled(True)
-        self.wafer_results_dialog.setWindowFlags(
-            self.wafer_results_dialog.windowFlags() | QtCore.Qt.WindowMinMaxButtonsHint | QtCore.Qt.WindowStaysOnTopHint
-        )
-        self.wafer_results_dialog.setStyleSheet("""
-            QDialog {
-                background: rgba(245, 245, 245, 220);
-                border: 1px solid #cfcfcf;
-                border-radius: 10px;
-            }
-        """)
-
-        popup_layout = QtWidgets.QVBoxLayout(self.wafer_results_dialog)
-        popup_layout.setContentsMargins(12, 12, 12, 12)
-        popup_layout.setSpacing(8)
-
-        self.wafer_results_list = QtWidgets.QListWidget(self.wafer_results_dialog)
-        self.wafer_results_list.setAlternatingRowColors(True)
-        self.wafer_results_list.setMinimumHeight(120)
-        self.wafer_results_list.setMinimumWidth(180)
-        self.wafer_results_list.setMaximumHeight(16777215)
-        self.wafer_results_list.setMaximumWidth(16777215)
-        self.wafer_results_list.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
-        self.wafer_results_list.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        self.wafer_results_list.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
-        self.wafer_results_list.setVisible(True)
-        self.wafer_results_list.setStyleSheet("""
-            QListWidget {
-                background: rgba(245, 245, 245, 220);
-                border: 1px solid #d0d0d0;
-                border-radius: 8px;
-                padding: 4px;
-                color: #1a1a1a;
-            }
-            QListWidget::item {
-                padding: 6px 8px;
-            }
-        """)
-        popup_layout.addWidget(self.wafer_results_list, stretch=1)
-
-        self.wafer_results_dialog.hide()
-        # Flag to track when operator hid results via Control Map entry
-        self._wafer_results_hidden_by_ctrlmap = False
 
         self.splitter = QtWidgets.QSplitter(Qt.Horizontal)
         self.splitter.setChildrenCollapsible(False)
@@ -7483,23 +5615,13 @@ class MainWindow(QtWidgets.QWidget):
         warn_layout.addWidget(self.continue_btn)
         lf_layout.addWidget(self.warning_widget)
 
-        self.wafer_results_list.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
-        self.wafer_results_list.setMinimumWidth(180)
-        self.wafer_results_list.setMaximumWidth(16777215)
-
         self.video_lbl = QtWidgets.QLabel()
         self.video_lbl.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
         self.video_lbl.setMinimumSize(640, 320)
         self.video_lbl.setAlignment(Qt.AlignCenter)
         self.video_lbl.setStyleSheet("background: #000000;")
         self.video_lbl.setScaledContents(False)
-
-        video_row = QtWidgets.QWidget()
-        video_row_layout = QtWidgets.QHBoxLayout(video_row)
-        video_row_layout.setContentsMargins(0, 0, 0, 0)
-        video_row_layout.setSpacing(8)
-        video_row_layout.addWidget(self.video_lbl, 1)
-        lf_layout.addWidget(video_row)
+        lf_layout.addWidget(self.video_lbl)
 
         self.video_lbl.setMouseTracking(True)
         self.video_lbl.setFocusPolicy(Qt.StrongFocus)
@@ -7601,7 +5723,7 @@ class MainWindow(QtWidgets.QWidget):
         self.intersect_accept_spin.setSingleStep(1.0)
         self.intersect_accept_spin.setValue(intersect_default)
         self.intersect_accept_spin.setSuffix(" %")
-        #self.intersect_accept_spin.setToolTip("If contaminate size â‰¥ value of ink dot inside ref, STOP")
+        #self.intersect_accept_spin.setToolTip("If contaminate size ≥ value of ink dot inside ref, STOP")
         self._intersect_accept_row_index = form.rowCount()  # Track row index for hiding in IDC mode
         form.addRow("Contamination size (% of reference)", self.intersect_accept_spin)
 
@@ -7656,31 +5778,32 @@ class MainWindow(QtWidgets.QWidget):
         
         form.addRow("Intensity Range (0%=White, 100%=Black)", intensity_range_layout)
         
-        # Greyscale Coverage Threshold (single value) with color-coded handle
+        # Greyscale Coverage Fail Range with descriptive label
         coverage_layout = QtWidgets.QHBoxLayout()
         coverage_layout.setContentsMargins(0, 0, 0, 0)
         coverage_layout.setSpacing(5)
         
-        # Read from current mode's config - use max as the threshold value
+        # Read from current mode's config to avoid cross-mode contamination
         coverage_min_default = float(mode_cfg.get("greyscale_coverage_fail_min_pct", GREYSCALE_COVERAGE_FAIL_MIN_DEFAULT))
         coverage_max_default = float(mode_cfg.get("greyscale_coverage_fail_max_pct", GREYSCALE_COVERAGE_FAIL_MAX_DEFAULT))
-        # Use max as the single threshold for the new slider
-        coverage_threshold_default = coverage_max_default
-        self._coverage_threshold = coverage_threshold_default
-        self._coverage_range_min = 0.0  # For backward compatibility
-        self._coverage_range_max = coverage_threshold_default  # For backward compatibility
-        self.greyscale_coverage_threshold_slider = SingleThresholdSlider(threshold=int(coverage_threshold_default))
-        self.greyscale_coverage_threshold_slider.setMinimumHeight(40)
-        self.greyscale_coverage_threshold_slider.set_value(int(coverage_threshold_default))
-        self.greyscale_coverage_threshold_slider.valueChanged.connect(self._on_coverage_threshold_slider_changed)
+        self._coverage_range_min = coverage_min_default
+        self._coverage_range_max = coverage_max_default
+        self.greyscale_coverage_range_slider = DualRangeSlider()
+        self.greyscale_coverage_range_slider.setMinimumHeight(40)
+        self.greyscale_coverage_range_slider.set_values(int(coverage_min_default), int(coverage_max_default))
+        self.greyscale_coverage_range_slider.rangeChanged.connect(self._on_coverage_range_slider_changed)
         
-        self.greyscale_coverage_value_lbl = QtWidgets.QLabel(f"{int(coverage_threshold_default)}%")
-        self.greyscale_coverage_value_lbl.setMinimumWidth(35)
-        self.greyscale_coverage_value_lbl.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self.greyscale_coverage_min_value_lbl = QtWidgets.QLabel(f"{int(coverage_min_default)}%")
+        self.greyscale_coverage_min_value_lbl.setMinimumWidth(35)
+        self.greyscale_coverage_min_value_lbl.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self.greyscale_coverage_max_value_lbl = QtWidgets.QLabel(f"{int(coverage_max_default)}%")
+        self.greyscale_coverage_max_value_lbl.setMinimumWidth(35)
+        self.greyscale_coverage_max_value_lbl.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
         
-        coverage_layout.addWidget(self.greyscale_coverage_value_lbl)
-        coverage_layout.addWidget(self.greyscale_coverage_threshold_slider, 1)
-        form.addRow("Coverage Pass Threshold %", coverage_layout)
+        coverage_layout.addWidget(self.greyscale_coverage_min_value_lbl)
+        coverage_layout.addWidget(self.greyscale_coverage_range_slider, 1)
+        coverage_layout.addWidget(self.greyscale_coverage_max_value_lbl)
+        form.addRow("Fail if Coverage IN Range %", coverage_layout)
         
         # Missing Detection Timing
         timing_layout = QtWidgets.QHBoxLayout()
@@ -7708,7 +5831,6 @@ class MainWindow(QtWidgets.QWidget):
         
         # Missing Detection Enable Checkbox
         self.detect_missing_check = QtWidgets.QCheckBox("Detect 'Missing' (Greyscale)")
-        self.detect_missing_check.setVisible(False)
         # Default checked state is driven by persistent config if available,
         # otherwise fall back to the current mode's greyscale detection setting.
         try:
@@ -7731,17 +5853,7 @@ class MainWindow(QtWidgets.QWidget):
             self.grid_check.setChecked(True)
         form.addRow(self.grid_check)
 
-        self.video_grayscale_check = QtWidgets.QCheckBox("Video display in greyscale")
-        try:
-            detection_controls = self.config.get('detection_controls', {}) if isinstance(self.config.get('detection_controls'), dict) else {}
-            self.video_grayscale_check.setChecked(bool(detection_controls.get('video_display_grayscale', False)))
-        except Exception:
-            self.video_grayscale_check.setChecked(False)
-        self.video_grayscale_check.setToolTip("Show the live video in grayscale while keeping detection overlays and logic unchanged.")
-        form.addRow(self.video_grayscale_check)
-
         self.force_pass_check = QtWidgets.QCheckBox("Force Pass All Commands (Testing Mode)")
-        self.force_pass_check.setVisible(False)
         try:
             detection_controls = self.config.get('detection_controls', {}) if isinstance(self.config.get('detection_controls'), dict) else {}
             self.force_pass_check.setChecked(bool(detection_controls.get('force_pass_mode', False)))
@@ -7816,11 +5928,6 @@ class MainWindow(QtWidgets.QWidget):
         self.show_idc_cmap_btn.clicked.connect(self._on_show_idc_cmap_rows)
         form.addRow(self.show_idc_cmap_btn)
 
-        self.idc_die_count_lbl = QtWidgets.QLabel("WXH: -")
-        self.idc_die_count_lbl.setStyleSheet("font-weight:bold;")
-        self.idc_die_count_lbl.setVisible(False)
-        form.addRow("Die Count WXH:", self.idc_die_count_lbl)
-
         group.setLayout(form)
         ctrl_layout.addWidget(group)
 
@@ -7869,18 +5976,17 @@ class MainWindow(QtWidgets.QWidget):
         gpu_layout.addRow("PyTorch SM Support:", self.pytorch_sm_support_lbl)
         gpu_layout.addRow("SM Compatibility:", self.sm_compatibility_lbl)
         gpu_layout.addRow("Compatible:", self.compatible_lbl)
-        gpu_layout.addRow("â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€", QtWidgets.QLabel(""))  # Separator - GPU
+        gpu_layout.addRow("─────────────", QtWidgets.QLabel(""))  # Separator - GPU
         gpu_layout.addRow("Model Format:", self.model_format_lbl)
         gpu_layout.addRow("Model Size:", self.model_size_lbl)
         gpu_layout.addRow("Model Compat:", self.model_compatible_lbl)
         gpu_layout.addRow("", self.model_compat_details_lbl)
-        gpu_layout.addRow("â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€", QtWidgets.QLabel(""))  # Separator - Monitor
+        gpu_layout.addRow("─────────────", QtWidgets.QLabel(""))  # Separator - Monitor
         gpu_layout.addRow("Usage:", self.gpu_usage_lbl)
         gpu_layout.addRow("Memory:", self.gpu_memory_lbl)
         gpu_layout.addRow("Temp:", self.gpu_temp_lbl)
         
         gpu_group.setLayout(gpu_layout)
-        self.gpu_group = gpu_group
         ctrl_layout.addWidget(gpu_group)
 
         self.snap_btn = QtWidgets.QPushButton("Snap Now")
@@ -7927,12 +6033,11 @@ class MainWindow(QtWidgets.QWidget):
         self.detect_small_check.toggled.connect(lambda checked: self._on_detection_control_changed("Detect 'Small Ink Dot'"))
         self.detect_intersect_check.toggled.connect(lambda checked: self._on_detection_control_changed("Detect 'Intersect'"))
         self.greyscale_intensity_range_slider.rangeChanged.connect(lambda min_val, max_val: self._on_detection_control_changed("Greyscale Intensity Range"))
-        self.greyscale_coverage_threshold_slider.valueChanged.connect(lambda value: self._on_detection_control_changed("Greyscale Coverage Threshold"))
+        self.greyscale_coverage_range_slider.rangeChanged.connect(lambda min_val, max_val: self._on_detection_control_changed("Greyscale Coverage Range"))
         self.missing_timing_spin.valueChanged.connect(lambda _: self._on_detection_control_changed("Missing Detection Delay"))
         self.period_inference_spin.valueChanged.connect(lambda _: self._on_detection_control_changed("Inference Detection Delay"))
         self.detect_missing_check.toggled.connect(lambda checked: self._on_detection_control_changed("Detect 'Missing'"))
         self.grid_check.toggled.connect(lambda checked: self._on_detection_control_changed("Show Grid / Refs"))
-        self.video_grayscale_check.toggled.connect(lambda checked: self._on_detection_control_changed("Video display grayscale"))
         self.force_pass_check.toggled.connect(lambda checked: self._on_detection_control_changed("Force Pass Mode"))
         # Wire intersect acceptance UI control (persisted per-mode)
         try:
@@ -7982,18 +6087,6 @@ class MainWindow(QtWidgets.QWidget):
         except Exception as e:
             logging.debug(f"Error updating from coverage range slider: {e}")
 
-    def _on_coverage_threshold_slider_changed(self, value):
-        """Update cached coverage threshold value when slider changes."""
-        try:
-            self._coverage_threshold = value
-            # For backward compatibility, set min to 0 and max to the threshold
-            self._coverage_range_min = 0.0
-            self._coverage_range_max = float(value)
-            if hasattr(self, 'greyscale_coverage_value_lbl'):
-                self.greyscale_coverage_value_lbl.setText(f"{value}%")
-        except Exception as e:
-            logging.debug(f"Error updating from coverage threshold slider: {e}")
-
     def _on_small_range_slider_changed(self, min_val, max_val):
         """Update cached small ink dot range values when slider changes and persist to config."""
         try:
@@ -8019,7 +6112,7 @@ class MainWindow(QtWidgets.QWidget):
             
             try:
                 self._save_config()
-                logging.info(f"âœ… Updated small ink dot range -> {min_val:.1f}%-{max_val:.1f}% (saved to config.json)")
+                logging.info(f"✅ Updated small ink dot range -> {min_val:.1f}%-{max_val:.1f}% (saved to config.json)")
             except Exception as e:
                 logging.warning(f"Failed to save small ink dot range to config: {e}")
         except Exception as e:
@@ -8052,7 +6145,7 @@ class MainWindow(QtWidgets.QWidget):
             try:
                 with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
                     json.dump(config, f, indent=4)
-                logging.info(f"ðŸ”„ Updated inference detection response delay -> {inference_val:.2f}s (saved to config.json)")
+                logging.info(f"🔄 Updated inference detection response delay -> {inference_val:.2f}s (saved to config.json)")
             except Exception as e:
                 logging.warning(f"Failed to persist config: {e}")
         except Exception as e:
@@ -8081,7 +6174,7 @@ class MainWindow(QtWidgets.QWidget):
             try:
                 with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
                     json.dump(config, f, indent=4)
-                logging.info(f"ðŸ”„ Updated missing detection response delay -> {missing_val:.2f}s (saved to config.json)")
+                logging.info(f"🔄 Updated missing detection response delay -> {missing_val:.2f}s (saved to config.json)")
             except Exception as e:
                 logging.warning(f"Failed to persist config: {e}")
         except Exception as e:
@@ -8113,7 +6206,7 @@ class MainWindow(QtWidgets.QWidget):
             try:
                 with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
                     json.dump(config, f, indent=4)
-                logging.info(f"ðŸ”„ Updated intersect size acceptance -> {val:.1f}% (saved to config.json)")
+                logging.info(f"🔄 Updated intersect size acceptance -> {val:.1f}% (saved to config.json)")
             except Exception as e:
                 logging.warning(f"Failed to persist config: {e}")
         except Exception as e:
@@ -8130,7 +6223,6 @@ class MainWindow(QtWidgets.QWidget):
                 'blur_variance_threshold': float(self.blur_spin.value()) if hasattr(self, 'blur_spin') else None,
                 'detect_missing': bool(self.detect_missing_check.isChecked()) if hasattr(self, 'detect_missing_check') else None,
                 'show_grid_refs': bool(self.grid_check.isChecked()) if hasattr(self, 'grid_check') else None,
-                'video_display_grayscale': bool(self.video_grayscale_check.isChecked()) if hasattr(self, 'video_grayscale_check') else None,
                 'force_pass_mode': bool(self.force_pass_check.isChecked()) if hasattr(self, 'force_pass_check') else None,
                 'greyscale_intensity_min_pct': int(getattr(self, '_range_slider_min', 0)),
                 'greyscale_intensity_max_pct': int(getattr(self, '_range_slider_max', 100)),
@@ -8165,9 +6257,9 @@ class MainWindow(QtWidgets.QWidget):
         try:
             state = self._get_detection_control_state()
             if context:
-                logging.info(f"ðŸ“‹ Detection Controls State [{context}]: {json.dumps(state, separators=(', ', ': '), sort_keys=True)}")
+                logging.info(f"📋 Detection Controls State [{context}]: {json.dumps(state, separators=(', ', ': '), sort_keys=True)}")
             else:
-                logging.info(f"ðŸ“‹ Detection Controls State: {json.dumps(state, separators=(', ', ': '), sort_keys=True)}")
+                logging.info(f"📋 Detection Controls State: {json.dumps(state, separators=(', ', ': '), sort_keys=True)}")
         except Exception as e:
             logging.warning(f"Failed to log detection control state [{context}]: {e}")
 
@@ -8176,7 +6268,7 @@ class MainWindow(QtWidgets.QWidget):
         try:
             with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
                 json.dump(config, f, indent=4)
-            logging.info("ðŸ”„ Saved updated config.json")
+            logging.info("🔄 Saved updated config.json")
         except Exception as e:
             logging.warning(f"Failed to save config.json: {e}")
 
@@ -8185,7 +6277,7 @@ class MainWindow(QtWidgets.QWidget):
         try:
             if not hasattr(self, 'config'):
                 return
-            logging.info(f"âœ³ï¸ Detection control changed: {control_name}")
+            logging.info(f"✳️ Detection control changed: {control_name}")
 
             threshold_controls = {
                 "Ink Dot Confidence",
@@ -8260,10 +6352,6 @@ class MainWindow(QtWidgets.QWidget):
                 detection_controls['detect_intersect'] = bool(self.detect_intersect_check.isChecked())
             elif control_name == "Show Grid / Refs":
                 detection_controls['show_grid_refs'] = bool(self.grid_check.isChecked())
-            elif control_name == "Video display grayscale":
-                detection_controls['video_display_grayscale'] = bool(self.video_grayscale_check.isChecked())
-                if hasattr(self, '_last_display_frame') and self._last_display_frame is not None:
-                    self._show_frame(self._last_display_frame)
             elif control_name == "Force Pass Mode":
                 detection_controls['force_pass_mode'] = bool(self.force_pass_check.isChecked())
             elif control_name == "Detect 'Missing'":
@@ -8337,7 +6425,7 @@ class MainWindow(QtWidgets.QWidget):
     def _on_ref_box_red_timeout(self):
         """Timer callback: turn ref boxes back to normal color after 3 seconds."""
         self._ref_box_turn_red = False
-        logging.info(f"âšª Reference boxes returned to normal color")
+        logging.info(f"⚪ Reference boxes returned to normal color")
 
        
         self.warning_lbl.setStyleSheet("""
@@ -8407,43 +6495,22 @@ class MainWindow(QtWidgets.QWidget):
                 self.images_btn.blockSignals(False)
             if hasattr(self, 'snapshot_thumbnails'):
                 self.snapshot_thumbnails = []
-            logging.info("Thumbnail strip cleared and hidden")
+            logging.info("✅ END_LOT: thumbnail strip cleared and hidden")
         except Exception as e:
             logging.exception(f"END_LOT thumbnail clear failed: {e}")
 
-    @QtCore.pyqtSlot()
-    def _run_end_lot_cleanup_for_handler(self):
-        """Run END_LOT session cleanup on the GUI thread.
-
-        The TCP socket thread should not directly tear down PyQt widgets or
-        clear references while the main window is still active, as that can
-        crash the process during END_LOT. This slot marshals the actual cleanup
-        onto the UI thread and stores the outcome for the async caller.
-        """
-        try:
-            handler = getattr(self, '_end_lot_command_handler', None)
-            result = bool(handler._clear_session()) if handler is not None else False
-            self._end_lot_clear_result = result
-            return result
-        except Exception:
-            logging.exception("Exception while running END_LOT cleanup on UI thread")
-            self._end_lot_clear_result = False
-            return False
-
-    @QtCore.pyqtSlot(str, int)
-    def show_end_lot_loading(self, message: str = "Generating lot summary...", progress: int = 0):
+    @QtCore.pyqtSlot(str)
+    def show_end_lot_loading(self, message: str = "Generating END_LOT reports..."):
         """Show/update a small loading dialog for END_LOT post-processing."""
         try:
             dlg = getattr(self, '_end_lot_loading_dialog', None)
             if dlg is None:
-                parent = self if threading.current_thread() is threading.main_thread() else None
-                dlg = LoadingDialog(parent, message or "Generating lot summary...")
+                dlg = LoadingDialog(self, message or "Generating END_LOT reports...")
                 dlg.setModal(False)
                 self._end_lot_loading_dialog = dlg
             else:
-                dlg.set_message(message or "Generating lot summary...")
+                dlg.set_message(message or "Generating END_LOT reports...")
 
-            dlg.set_progress(progress if progress is not None else None, message or "Generating lot summary...")
             if not dlg.isVisible():
                 dlg.show()
             dlg.raise_()
@@ -8452,246 +6519,23 @@ class MainWindow(QtWidgets.QWidget):
         except Exception:
             logging.debug("Failed to show END_LOT loading dialog", exc_info=True)
 
-    @QtCore.pyqtSlot(str, int)
-    def update_end_lot_loading(self, message: str, progress: int = 0):
-        """Update END_LOT loading dialog message and progress."""
+    @QtCore.pyqtSlot(str)
+    def update_end_lot_loading(self, message: str):
+        """Update END_LOT loading dialog message."""
         try:
             dlg = getattr(self, '_end_lot_loading_dialog', None)
             if dlg is None:
-                self.show_end_lot_loading(message, progress)
-                dlg = getattr(self, '_end_lot_loading_dialog', None)
-
-            if dlg is not None:
-                final_message = message if message is not None else "Generating lot summary..."
-                if progress >= 100 and not final_message.strip():
-                    final_message = "Counting complete. You may continue."
-                dlg.set_progress(progress if progress is not None else None, final_message)
-
+                self.show_end_lot_loading(message)
+                return
+            dlg.set_message(message or "Generating END_LOT reports...")
             QtWidgets.QApplication.processEvents()
         except Exception:
             logging.debug("Failed to update END_LOT loading dialog", exc_info=True)
-
-    @QtCore.pyqtSlot(str)
-    def show_end_lot_payload_preview(self, message: str):
-        """Let the operator submit now or defer the PROMIS API send."""
-        box = QtWidgets.QMessageBox(
-            self,
-        )
-        box.setIcon(QtWidgets.QMessageBox.Information)
-        box.setWindowTitle('PROMIS Data Review')
-        box.setText(str(message or ''))
-        send_button = box.addButton('OK', QtWidgets.QMessageBox.AcceptRole)
-        box.addButton("Don't Send Yet", QtWidgets.QMessageBox.RejectRole)
-        box.setDefaultButton(send_button)
-        box.setWindowFlags(box.windowFlags() | QtCore.Qt.WindowStaysOnTopHint)
-        box.setWindowModality(QtCore.Qt.ApplicationModal)
-        box.show()
-        box.raise_()
-        box.activateWindow()
-        QtWidgets.QApplication.processEvents()
-        logging.info('[END_LOT] Operator PROMIS confirmation popup displayed')
-        box.exec_()
-        send_now = box.clickedButton() is send_button
-        self._end_lot_payload_send_now = send_now
-        logging.info('[END_LOT] Operator PROMIS confirmation choice: %s', 'SEND NOW' if send_now else 'DON\'T SEND YET')
-        return send_now
-
-    @QtCore.pyqtSlot(str, str)
-    def show_end_lot_result(self, status: str, message: str):
-        """Show a success, deferred, or failure result that remains until acknowledged."""
-        try:
-            dlg = getattr(self, '_end_lot_loading_dialog', None)
-            if dlg is not None:
-                dlg.hide()
-                dlg.deleteLater()
-                self._end_lot_loading_dialog = None
-
-            if str(status).strip().upper() == 'DEFERRED':
-                result_text = 'FAIL\n\nData saved but not sent to PROMIS.'
-                last_status = getattr(self, '_last_lot_json_status', None) or {}
-                json_path = str(last_status.get('path') or '') if isinstance(last_status, dict) else ''
-                if json_path and os.path.isfile(json_path):
-                    box = QtWidgets.QMessageBox(
-                        QtWidgets.QMessageBox.Warning,
-                        'PROMIS Update',
-                        result_text,
-                        QtWidgets.QMessageBox.NoButton,
-                        self,
-                    )
-                    retry_button = box.addButton('Retry', QtWidgets.QMessageBox.ActionRole)
-                    box.addButton('OK', QtWidgets.QMessageBox.AcceptRole)
-                    box.exec_()
-                    if box.clickedButton() is retry_button:
-                        self.retry_end_lot_update()
-                else:
-                    QtWidgets.QMessageBox.warning(
-                        self,
-                        'PROMIS Update',
-                        result_text,
-                        QtWidgets.QMessageBox.Ok,
-                    )
-                return
-            elif str(status).strip().upper() == 'SUCCESS':
-                result_text = 'SUCCESS\n\nPlease Track Out This Lot'
-                QtWidgets.QMessageBox.information(
-                    self,
-                    'PROMIS Update',
-                    result_text,
-                    QtWidgets.QMessageBox.Ok,
-                )
-            else:
-                failure_message = str(message or '').strip()
-                failure_message_lower = failure_message.casefold()
-                validation_error = any(term in failure_message_lower for term in (
-                    'low yield',
-                    'not run idc yet',
-                    'rerun wafer',
-                    'rerun',
-                    'does not match the latest recount',
-                    'no eligible pass dies',
-                    'one or more wafer reports',
-                    'could not write final lot json',
-                    'no active wafer folder',
-                    'invalid end_lot',
-                ))
-                if not validation_error:
-                    failure_message = 'IDC Fail Update All Good Die Count to Promis'
-
-                result_text = f'FAIL\n\n{failure_message}'
-                last_status = getattr(self, '_last_lot_json_status', None) or {}
-                api_status = str(last_status.get('api_status') or '').casefold() if isinstance(last_status, dict) else ''
-                connection_status = any(term in api_status for term in (
-                    'connection', 'timed out', 'timeout', 'network', 'dns', 'refused',
-                    'unreachable', 'remote disconnected', 'http 408', 'http 429',
-                    'http 500', 'http 502', 'http 503', 'http 504',
-                ))
-                status_message = str(last_status.get('message') or '').casefold() if isinstance(last_status, dict) else ''
-                generic_api_failure = (
-                    'lot summary could not be updated to promis'
-                    in status_message
-                    or 'could not be updated to promis'
-                    in status_message
-                    or 'failed to send lot summary' in status_message
-                    or 'check the connection or application log' in status_message
-                )
-                retryable_status = isinstance(last_status, dict) and (
-                    bool(last_status.get('retryable'))
-                    or bool(last_status.get('send_attempted'))
-                    or connection_status
-                    or generic_api_failure
-                )
-                can_retry = (
-                    not validation_error
-                    and retryable_status
-                    and bool(last_status.get('path'))
-                    and os.path.isfile(str(last_status.get('path')))
-                )
-                if can_retry:
-                    box = QtWidgets.QMessageBox(
-                        QtWidgets.QMessageBox.Warning,
-                        'PROMIS Update',
-                        result_text,
-                        QtWidgets.QMessageBox.NoButton,
-                        self,
-                    )
-                    retry_button = box.addButton('Retry', QtWidgets.QMessageBox.ActionRole)
-                    box.addButton('OK', QtWidgets.QMessageBox.AcceptRole)
-                    box.exec_()
-                    if box.clickedButton() is retry_button:
-                        self.retry_end_lot_update()
-                else:
-                    QtWidgets.QMessageBox.warning(
-                        self,
-                        'PROMIS Update',
-                        result_text,
-                        QtWidgets.QMessageBox.Ok,
-                    )
-        except Exception:
-            logging.exception('Failed to show END_LOT result popup')
-
-    def retry_end_lot_update(self):
-        """Retry the saved lot JSON after a transient API connection failure."""
-        last_status = getattr(self, '_last_lot_json_status', None) or {}
-        if not isinstance(last_status, dict):
-            return
-
-        json_path = str(last_status.get('path') or '')
-        status_message = str(last_status.get('message') or '').casefold()
-        api_status = str(last_status.get('api_status') or '').casefold()
-        validation_error = any(term in status_message for term in (
-            'low yield', 'not run idc yet', 'rerun',
-            'does not match the latest recount', 'no eligible pass dies',
-        ))
-        generic_api_failure = (
-            'lot summary could not be updated to promis' in status_message
-            or 'could not be updated to promis' in status_message
-            or 'check the connection or application log' in status_message
-        )
-        connection_status = any(term in api_status for term in (
-            'connection', 'timed out', 'timeout', 'network', 'dns', 'refused',
-            'unreachable', 'remote disconnected', 'http 408', 'http 429',
-            'http 500', 'http 502', 'http 503', 'http 504',
-        ))
-        if validation_error:
-            return
-        if not (
-            bool(last_status.get('retryable'))
-            or bool(last_status.get('send_attempted'))
-            or str(last_status.get('status') or '').strip().upper() == 'DEFERRED'
-            or generic_api_failure
-            or connection_status
-        ):
-            return
-        if not json_path or not os.path.isfile(json_path):
-            return
-
-        try:
-            import inkdot_distance_handler
-
-            handler = inkdot_distance_handler.get_end_lot_handler()
-            send_ok, send_message = handler._send_lot_summary_once(json_path)
-            if send_ok:
-                self._last_lot_json_status = {
-                    **last_status,
-                    'status': 'SUCCESS',
-                    'message': 'IDC Success Update All Good Die Count to Promis',
-                    'api_status': send_message,
-                    'retryable': False,
-                }
-                QtWidgets.QMessageBox.information(
-                    self,
-                    'PROMIS Update',
-                    'SUCCESS\n\nPlease Track Out This Lot',
-                    QtWidgets.QMessageBox.Ok,
-                )
-                return
-
-            self._last_lot_json_status = {
-                **last_status,
-                'status': 'FAIL',
-                'message': 'IDC Fail Update All Good Die Count to Promis',
-                'api_status': send_message,
-                # The saved summary is still valid. Keep manual retry available
-                # for any generic PROMIS send failure; validation failures are
-                # rejected before reaching this point.
-                'retryable': True,
-            }
-            self.show_end_lot_result('FAIL', self._last_lot_json_status['message'])
-        except Exception:
-            logging.exception('Failed to retry sending lot summary JSON to PROMIS')
-            QtWidgets.QMessageBox.warning(
-                self,
-                'PROMIS Update',
-                'FAIL\n\nIDC Fail Update All Good Die Count to Promis',
-                QtWidgets.QMessageBox.Ok,
-            )
 
     @QtCore.pyqtSlot()
     def hide_end_lot_loading(self):
         """Hide END_LOT loading dialog if present."""
         try:
-            if getattr(self, '_end_lot_counting_active', False) or (getattr(self, '_wafer_generation_status', {}) or {}):
-                return
             dlg = getattr(self, '_end_lot_loading_dialog', None)
             if dlg is not None:
                 dlg.hide()
@@ -8703,43 +6547,6 @@ class MainWindow(QtWidgets.QWidget):
             QtWidgets.QApplication.processEvents()
         except Exception:
             logging.debug("Failed to hide END_LOT loading dialog", exc_info=True)
-
-    @QtCore.pyqtSlot(str, int)
-    def show_stale_wafer_delete_loading(self, message: str = "Deleting stale wafer folder...", progress: int = 0):
-        """Show a dedicated progress dialog for stale wafer folder cleanup."""
-        try:
-            dlg = getattr(self, '_stale_wafer_delete_dialog', None)
-            if dlg is None:
-                dlg = LoadingDialog(self, message or "Deleting stale wafer folder...")
-                dlg.setModal(False)
-                self._stale_wafer_delete_dialog = dlg
-            else:
-                dlg.set_message(message or "Deleting stale wafer folder...")
-
-            dlg.set_progress(max(0, min(100, int(progress))), message or "Deleting stale wafer folder...")
-            if not dlg.isVisible():
-                dlg.show()
-            dlg.raise_()
-            dlg.activateWindow()
-            QtWidgets.QApplication.processEvents()
-        except Exception:
-            logging.debug("Failed to show stale wafer delete dialog", exc_info=True)
-
-    @QtCore.pyqtSlot()
-    def hide_stale_wafer_delete_loading(self):
-        """Hide the dedicated stale wafer delete progress dialog."""
-        try:
-            dlg = getattr(self, '_stale_wafer_delete_dialog', None)
-            if dlg is not None:
-                dlg.hide()
-                try:
-                    dlg.deleteLater()
-                except Exception:
-                    pass
-                self._stale_wafer_delete_dialog = None
-            QtWidgets.QApplication.processEvents()
-        except Exception:
-            logging.debug("Failed to hide stale wafer delete dialog", exc_info=True)
 
     def _start_continue_countdown(self, seconds=1):
         self._continue_countdown = seconds
@@ -8775,7 +6582,7 @@ class MainWindow(QtWidgets.QWidget):
             if gpu_stats:
                 # GPU is available - show GPU stats
                 # Update GPU usage percentage
-                util_str = f"{gpu_stats['utilization']:.1f}% | {gpu_stats['temperature']:.0f}Â°C"
+                util_str = f"{gpu_stats['utilization']:.1f}% | {gpu_stats['temperature']:.0f}°C"
                 self.gpu_usage_lbl.setText(util_str)
                 
                 # Update memory usage
@@ -8793,16 +6600,12 @@ class MainWindow(QtWidgets.QWidget):
                 else:
                     temp_color = "#00aa00"  # Green
                 
-                self.gpu_temp_lbl.setText(f"{temp:.0f}Â°C")
+                self.gpu_temp_lbl.setText(f"{temp:.0f}°C")
                 self.gpu_temp_lbl.setStyleSheet(f"color: {temp_color}; font-weight: bold;")
                 
                 # Update status bar GPU label
                 mem_gb = gpu_stats['memory_used'] / 1024.0
-                sharpness_text = ""
-                sharpness_pct = getattr(self, "_last_sharpness_pct", None)
-                if sharpness_pct is not None:
-                    sharpness_text = f" | Sharp: {sharpness_pct:.1f}%"
-                self.status_gpu_lbl.setText(f"GPU: {gpu_stats['utilization']:.0f}% | {mem_gb:.1f}GB{sharpness_text}")
+                self.status_gpu_lbl.setText(f"GPU: {gpu_stats['utilization']:.0f}% | {mem_gb:.1f}GB")
                 
                 # Color code status bar based on utilization
                 if gpu_stats['utilization'] > 80:
@@ -8834,11 +6637,7 @@ class MainWindow(QtWidgets.QWidget):
                     
                     # Update status bar
                     mem_gb = cpu_stats['memory_used'] / 1024.0
-                    sharpness_text = ""
-                    sharpness_pct = getattr(self, "_last_sharpness_pct", None)
-                    if sharpness_pct is not None:
-                        sharpness_text = f" | Sharp: {sharpness_pct:.1f}%"
-                    self.status_gpu_lbl.setText(f"CPU: {cpu_stats['cpu_percent']:.0f}% | {mem_gb:.1f}GB{sharpness_text}")
+                    self.status_gpu_lbl.setText(f"CPU: {cpu_stats['cpu_percent']:.0f}% | {mem_gb:.1f}GB")
                     
                     # Color code status bar based on CPU utilization
                     if cpu_stats['cpu_percent'] > 80:
@@ -8921,9 +6720,9 @@ class MainWindow(QtWidgets.QWidget):
 
             if prev_state != self._reink_mode_active:
                 if self._reink_mode_active:
-                    logging.info("[MODE_CHANGE] ðŸ” REINK MODE ENABLED (contamination threshold bypassed)")
+                    logging.info("[MODE_CHANGE] 🔁 REINK MODE ENABLED (contamination threshold bypassed)")
                 else:
-                    logging.info("[MODE_CHANGE] ðŸ” REINK MODE DISABLED (normal contamination threshold logic)")
+                    logging.info("[MODE_CHANGE] 🔁 REINK MODE DISABLED (normal contamination threshold logic)")
         except Exception as e:
             logging.warning(f"Failed to update REINK mode indicator: {e}")
 
@@ -8951,16 +6750,16 @@ class MainWindow(QtWidgets.QWidget):
                 warnings = compat_info.get('warnings', [])
 
                 if optimization == 'Optimized':
-                    compatible_text = f"âœ“ Optimized ({compute_cap})"
+                    compatible_text = f"✓ Optimized ({compute_cap})"
                     compatible_color = "#00aa00"
                 elif optimization == 'Compatible':
-                    compatible_text = f"âœ“ Compatible ({compute_cap})"
+                    compatible_text = f"✓ Compatible ({compute_cap})"
                     compatible_color = "#0099cc"
                 elif optimization == 'Partial':
-                    compatible_text = f"âš  Partial ({compute_cap})"
+                    compatible_text = f"⚠ Partial ({compute_cap})"
                     compatible_color = "#ffaa00"
                 else:
-                    compatible_text = f"âœ— Limited ({compute_cap})"
+                    compatible_text = f"✗ Limited ({compute_cap})"
                     compatible_color = "#ff6600"
 
                 if warnings:
@@ -9010,10 +6809,10 @@ class MainWindow(QtWidgets.QWidget):
                     
                     # SM compatibility check
                     if sm_major >= 7:
-                        sm_compat = "âœ“ Compatible"
+                        sm_compat = "✓ Compatible"
                         sm_compat_color = "#00cc00"
                     else:
-                        sm_compat = "âœ— Incompatible"
+                        sm_compat = "✗ Incompatible"
                         sm_compat_color = "#ff0000"
                     
                     self.sm_compatibility_lbl.setText(sm_compat)
@@ -9032,7 +6831,7 @@ class MainWindow(QtWidgets.QWidget):
                 self.sm_capability_lbl.setText("N/A")
                 self.pytorch_sm_support_lbl.setText("CPU mode (no SM)")
                 self.sm_compatibility_lbl.setText("N/A")
-                compatible_text = "âœ“ CPU Mode"
+                compatible_text = "✓ CPU Mode"
                 compatible_color = "#0099cc"
 
             # Set CUDA and PyTorch versions
@@ -9049,12 +6848,12 @@ class MainWindow(QtWidgets.QWidget):
             # Show functional compatibility status with detailed diagnostics
             if model_compat.get('compatible', False):
                 running_on = model_compat.get('running_on', 'GPU' if gpu_available else 'CPU')
-                model_text = f"âœ“ Compatible ({running_on})"
+                model_text = f"✓ Compatible ({running_on})"
                 model_color = "#00cc00"  # Green for success
                 details_text = ""
                 details_tooltip = f"Model is compatible and can run on {running_on}."
             else:
-                model_text = "âœ— Functionally Incompatible"
+                model_text = "✗ Functionally Incompatible"
                 model_color = "#ff0000"  # Red for failure
                 
                 # Build detailed diagnostic message
@@ -9065,11 +6864,11 @@ class MainWindow(QtWidgets.QWidget):
                             # Extract kernel mismatch details
                             if "no kernel" in warning.lower():
                                 details_list.append(
-                                    f"ðŸ”´ CUDA Kernel Mismatch:\n"
-                                    f"   â€¢ PyTorch version: {pytorch_version}\n"
-                                    f"   â€¢ CUDA version (compiled): {cuda_version}\n"
-                                    f"   â€¢ GPU arch may not match compiled CUDA kernel\n"
-                                    f"   â€¢ Solution: Use PyTorch compatible with CUDA runtime"
+                                    f"🔴 CUDA Kernel Mismatch:\n"
+                                    f"   • PyTorch version: {pytorch_version}\n"
+                                    f"   • CUDA version (compiled): {cuda_version}\n"
+                                    f"   • GPU arch may not match compiled CUDA kernel\n"
+                                    f"   • Solution: Use PyTorch compatible with CUDA runtime"
                                 )
                             else:
                                 details_list.append(f"Error: {warning[:80]}")
@@ -9115,15 +6914,15 @@ class MainWindow(QtWidgets.QWidget):
             
             fake_host = config.get('network', {}).get('host', '127.0.0.1')
             fake_port = config.get('network', {}).get('port', 8888)
-            logging.info(f"ðŸ”Œ Connect button pressed: simulated fake IP/port sent as {fake_host}:{fake_port}")
+            logging.info(f"🔌 Connect button pressed: simulated fake IP/port sent as {fake_host}:{fake_port}")
             
             if hasattr(self, 'connection_server') and self.connection_server:
                 self.connection_server.client_address = (fake_host, fake_port)
                 self.connection_server.client_connected = True
-                logging.info(f"ðŸ”Œ Simulated client address set to {fake_host}:{fake_port}")
+                logging.info(f"🔌 Simulated client address set to {fake_host}:{fake_port}")
                 self._update_network_status_labels()
             
-            logging.debug("ðŸ”— Simulating connection...")
+            logging.debug("🔗 Simulating connection...")
             
             # Update progress label callback
             def update_progress(message: str):
@@ -9152,9 +6951,9 @@ class MainWindow(QtWidgets.QWidget):
             # Pass all commands in sequence
             self.test_simulator.run_command_sequence(commands, callback=update_progress)
             
-            logging.debug("âœ… Connection: Ready for input")
+            logging.debug("✅ Connection: Ready for input")
         except Exception as e:
-            logging.error(f"âŒ Failed to start dummy connection: {e}")
+            logging.error(f"❌ Failed to start dummy connection: {e}")
             self.test_status_label.setText(f"Error: {str(e)}")
             self.test_status_label.setStyleSheet("color: red; font-weight: bold;")
             self.test_button.setEnabled(True)
@@ -9169,7 +6968,7 @@ class MainWindow(QtWidgets.QWidget):
         try:
             if hasattr(self, 'test_simulator') and self.test_simulator:
                 self.test_simulator.stop_test()
-                logging.info("â¹ï¸ Testing sequence stopped by user")
+                logging.info("⏹️ Testing sequence stopped by user")
             
             # Re-enable test button and disable stop button
             self.test_button.setEnabled(True)
@@ -9181,7 +6980,7 @@ class MainWindow(QtWidgets.QWidget):
             if hasattr(self, 'test_simulator') and self.test_simulator:
                 self.test_simulator.print_results()
         except Exception as e:
-            logging.error(f"âŒ Failed to stop testing: {e}")
+            logging.error(f"❌ Failed to stop testing: {e}")
 
     def _on_continue(self):
         try:
@@ -9202,7 +7001,7 @@ class MainWindow(QtWidgets.QWidget):
     def _on_force_pass_inkdot_distance_clicked(self):
         """Handle End Process button click - set flag to force next INKDOT_DISTANCE to ECD=0 ETX=1"""
         self._pending_force_pass_inkdot_distance = True
-        logging.info("âœ… End Process button clicked - waiting for next INKDOT_DISTANCE command.")
+        logging.info("✅ End Process button clicked - waiting for next INKDOT_DISTANCE command.")
         logging.info("   When received, the response sent to mapper will use MID/TID from that incoming command and force ECD=0 ETX=1.")
         logging.info("   Expected response template: CMD=CMD_ACK MID=<MID> TID=<TID> INST_NAME=INKDOT_DISTANCE ECD=0 ETX=1")
         # Optionally provide visual feedback
@@ -9250,10 +7049,10 @@ class MainWindow(QtWidgets.QWidget):
             raw_fg = checkfront.get_foreground_window_info()
             fg = _coerce_to_str(raw_fg)
             if _is_app_or_mapper(fg):
-                logging.info("âœ… Foreground accepted -> STOP triggered")
+                logging.info("✅ Foreground accepted -> STOP triggered")
                 self._on_stop()
             else:
-                logging.info("â„¹ï¸ STOP ignored. Foreground: %r", fg)
+                logging.info("ℹ️ STOP ignored. Foreground: %r", fg)
         except Exception as e:
             logging.exception("STOP hotkey error: %s", e)
 
@@ -9292,7 +7091,7 @@ class MainWindow(QtWidgets.QWidget):
     def _toggle_video_fullscreen(self):
         if not self.is_fullscreen:
             self.fullscreen_window = QtWidgets.QDialog(self, flags=Qt.Window)
-            self.fullscreen_window.setWindowTitle(f"Die_Count_System_{TINK_ID} â€” Live Stream Fullscreen")
+            self.fullscreen_window.setWindowTitle(f"Inking_Detection_System_{TINK_ID} — Live Stream Fullscreen")
             self.fullscreen_window.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
             self.fullscreen_window.showFullScreen()
 
@@ -9370,7 +7169,6 @@ class MainWindow(QtWidgets.QWidget):
         self.last_bad_inking = 0
         self._last_idc_die_count_width = 0
         self._last_idc_die_count_height = 0
-        self._last_idc_t_count = 0
         
         # Detection capability tracking
         self.detection_count = 0
@@ -9381,55 +7179,15 @@ class MainWindow(QtWidgets.QWidget):
         self._idc_cmap_generated_path = None
         self._idc_cmap_ready_to_generate = False
         self._idc_cmap_confirmed = False
-        self._idc_use_generated_cmap_for_live_overlay = False
-        self._last_generated_t_locations_report = None
-
-    def _get_required_ref_count(self) -> int:
-        """Return the number of reference boxes selected for the current session."""
-        selected_count = getattr(self, '_selected_ref_count', None)
-        if isinstance(selected_count, int) and selected_count in (1, 2, 3):
-            return selected_count
-
-        estimated_count = getattr(self, '_estimated_die_count_fit', None)
-        if isinstance(estimated_count, int) and estimated_count in (1, 2, 3):
-            return estimated_count
-
-        if getattr(self, '_current_inspection_mode', None) == 'Die Count':
-            return 3
-        return 1
-
-    def count_drawn_refs(self) -> int:
-        """Count reference boxes that have actually been drawn."""
-        return sum(
-            getattr(self, name, None) is not None
-            for name in ('_saved_ref_box1', '_saved_ref_box2', '_saved_ref_box3')
-        )
-
-    def _required_refs_drawn(self) -> bool:
-        return self.count_drawn_refs() >= self._get_required_ref_count()
 
     def _set_idc_confirm_button_ready(self, enabled: bool):
         try:
             if not enabled:
                 self._idc_cmap_confirmed = False
-                self._last_generated_t_locations_report = None
             self._idc_cmap_ready_to_generate = enabled
             is_die_count = getattr(self, '_current_inspection_mode', None) == 'Die Count'
-            should_show = is_die_count
-
-            if should_show:
-                try:
-                    if not self.isVisible():
-                        self.show()
-                except Exception:
-                    pass
-
-            self.idc_confirm_btn.setVisible(should_show)
-            self.ref_reset_btn.setVisible(should_show)
-            if not enabled and hasattr(self, 'pdpw_lbl'):
-                self.pdpw_lbl.setVisible(False)
+            self.idc_confirm_btn.setVisible(is_die_count)
             self.idc_confirm_btn.setEnabled(enabled and getattr(self, '_current_inspection_mode', None) == 'Die Count')
-            self.ref_reset_btn.setEnabled(is_die_count)
             if enabled:
                 self.idc_confirm_btn.setText('Generate cmap')
             else:
@@ -9438,29 +7196,7 @@ class MainWindow(QtWidgets.QWidget):
                 f'IDC confirm button ready state changed: ready={self._idc_cmap_ready_to_generate}, confirmed={self._idc_cmap_confirmed}, visible={self.idc_confirm_btn.isVisible()}, enabled={self.idc_confirm_btn.isEnabled()}'
             )
         except Exception as e:
-            logging.error(f'âŒ Failed to update IDC confirm button state: {e}')
-
-    def _start_alignment_box_draw(self):
-        try:
-            if self._saved_ref_box1 is None or self._saved_ref_box2 is None or self._saved_ref_box3 is None:
-                QtWidgets.QToolTip.showText(
-                    self.mapToGlobal(QtCore.QPoint(40, 60)),
-                    "Draw all 3 refs first before the alignment box."
-                )
-                return
-
-            self._alignment_box_draw_mode = True
-            self._rb_origin_local_pos = None
-            self._rb_active = False
-            self.rubberband.hide()
-            self.video_lbl.setCursor(Qt.CrossCursor)
-            self._hide_prev_grid = True
-            QtWidgets.QToolTip.showText(
-                self.mapToGlobal(QtCore.QPoint(40, 60)),
-                "Draw the alignment box. Only the border/edge pixels will be sampled."
-            )
-        except Exception:
-            logging.exception("Failed to start alignment box draw")
+            logging.error(f'❌ Failed to update IDC confirm button state: {e}')
 
     def _on_idc_confirm_btn_clicked(self):
         try:
@@ -9478,20 +7214,21 @@ class MainWindow(QtWidgets.QWidget):
                 pass
             self.idc_confirm_btn.setEnabled(False)
             self.idc_confirm_btn.setText('Generating...')
-            self.pdpw_lbl.setVisible(False)
-            self._last_generated_t_locations_report = None
-            logging.info('âœ… IDC cmap generation confirmed by user')
+            logging.info('✅ IDC cmap generation confirmed by user')
             generated_path = self._generate_idc_cmap_now()
             if generated_path:
-                logging.info(f'ðŸŸ¢ IDC cmap generated on button click: {generated_path}')
-                self._show_pdpw_from_t_locations_report()
-                success_message = (
-                    'New cmap.xml created successfully.\n\n'
-                    'Press OK to continue.'
-                )
-                self.show_idc_cmap_ready_dialog(success_message)
+                logging.info(f'🟢 IDC cmap generated on button click: {generated_path}')
+                try:
+                    QtWidgets.QMessageBox.information(
+                        self,
+                        'IDC cmap generated',
+                        f'New cmap.xml created successfully.\n\nPath: {generated_path}\n\nPress OK to continue.',
+                        QtWidgets.QMessageBox.Ok,
+                    )
+                except Exception as e:
+                    logging.error(f'❌ Failed to show IDC cmap generated dialog: {e}')
             else:
-                logging.error('âŒ IDC cmap generation failed on button click')
+                logging.error('❌ IDC cmap generation failed on button click')
                 try:
                     QtWidgets.QMessageBox.warning(
                         self,
@@ -9500,83 +7237,13 @@ class MainWindow(QtWidgets.QWidget):
                         QtWidgets.QMessageBox.Ok,
                     )
                 except Exception as e:
-                    logging.error(f'âŒ Failed to show IDC cmap failed dialog: {e}')
+                    logging.error(f'❌ Failed to show IDC cmap failed dialog: {e}')
         except Exception as e:
-            logging.error(f'âŒ IDC confirm button handler failed: {e}')
+            logging.error(f'❌ IDC confirm button handler failed: {e}')
         finally:
             self._idc_cmap_confirmed = False
             self.idc_confirm_btn.setText('Generate cmap')
             self.idc_confirm_btn.setEnabled(getattr(self, '_current_inspection_mode', None) == 'Die Count')
-
-    def _get_or_create_idc_t_locations_report(self, report_helper, input_cmap_path, generated_cmap_path):
-        """Reuse the Active Die Location report, creating it from CMAP only when absent."""
-        active_die_location_folder = report_helper._resolve_control_map_report_folder()
-        if not active_die_location_folder:
-            raise RuntimeError('Active Die Location folder could not be resolved')
-
-        report_path = os.path.join(active_die_location_folder, 'wafer_t_locations.txt')
-        if os.path.isfile(report_path):
-            logging.info('Preserving existing Active Die Location wafer_t_locations.txt: %s', report_path)
-            return report_path
-
-        source_cmap_path = input_cmap_path if os.path.isfile(input_cmap_path) else generated_cmap_path
-        t_locations = report_helper._extract_t_locations_from_cmap(source_cmap_path)
-        return report_helper._write_t_locations_report(
-            wafer_folder=active_die_location_folder,
-            cmap_path=source_cmap_path,
-            t_locations=t_locations,
-            control_map_folder=active_die_location_folder,
-        )
-
-    def _show_pdpw_from_t_locations_report(self):
-        """Show PDPW using the Total T locations value in wafer_t_locations.txt."""
-        report_path = getattr(self, '_last_generated_t_locations_report', None)
-        total_match = None
-        try:
-            if report_path and os.path.isfile(report_path):
-                with open(report_path, 'r', encoding='utf-8', errors='ignore') as report_file:
-                    for line in report_file:
-                        match = re.match(r'^\s*#\s*Total\s+T\s+locations\s*:\s*(\d+)\s*$', line, re.IGNORECASE)
-                        if match:
-                            total_match = int(match.group(1))
-                            break
-        except Exception:
-            logging.exception('Failed to read Total T locations from wafer_t_locations.txt')
-
-        if total_match is None:
-            self.pdpw_lbl.setVisible(False)
-            logging.warning('PDPW not displayed: Total T locations was not found in the generated report')
-            return
-
-        self.pdpw_lbl.setText(f'PDPW:{total_match}')
-        self.pdpw_lbl.setVisible(True)
-
-    @staticmethod
-    def _ensure_idc_cmap_output_dir(output_root, control_map_base):
-        """Create a CMAP output directory without replacing a conflicting file."""
-        preferred_dir = os.path.join(output_root, f'{control_map_base}_IDC')
-        try:
-            os.makedirs(preferred_dir, exist_ok=True)
-            return preferred_dir
-        except FileExistsError:
-            # Another process may have created the directory between the initial
-            # check and mkdir; only fall back if the colliding path is not a dir.
-            if os.path.isdir(preferred_dir):
-                return preferred_dir
-
-        fallback_base = os.path.join(output_root, f'{control_map_base}_IDC_Generated')
-        fallback_dir = fallback_base
-        suffix = 2
-        while os.path.exists(fallback_dir) and not os.path.isdir(fallback_dir):
-            fallback_dir = f'{fallback_base}_{suffix}'
-            suffix += 1
-        os.makedirs(fallback_dir, exist_ok=True)
-        logging.warning(
-            'IDC CMAP output path exists as a file; using alternate output directory: %s -> %s',
-            preferred_dir,
-            fallback_dir,
-        )
-        return fallback_dir
 
     def _generate_idc_cmap_now(self):
         try:
@@ -9585,18 +7252,7 @@ class MainWindow(QtWidgets.QWidget):
                 logging.warning('IDC cmap generation requested outside Die Count mode')
                 return None
 
-            # displayed name may include the visual `_IDC` suffix; for backend lookup
-            # we must use the original CMAP folder name (without the `_IDC` suffix).
             control_map_name = getattr(self, '_wafer_control_map_name', None) or getattr(self, '_current_control_map_name', None)
-            control_map_name = str(control_map_name or '').strip()
-            # derive base name used for reading original CMAP (remove trailing _IDC if present)
-            if control_map_name.upper().endswith('_IDC'):
-                control_map_base = control_map_name[:-4]
-            else:
-                control_map_base = control_map_name
-            control_map_base = control_map_base.strip().upper()
-            if control_map_base == 'FET_BB83_AZ':
-                control_map_base = 'FET_BB83'
             cols = int(getattr(self, '_last_idc_die_count_width', 0) or 0)
             rows = int(getattr(self, '_last_idc_die_count_height', 0) or 0)
 
@@ -9609,27 +7265,23 @@ class MainWindow(QtWidgets.QWidget):
             lot_folder_path = None
             try:
                 if hasattr(self, '_wafer_id') and self._wafer_id and hasattr(self, '_wafer_lot_name') and self._wafer_lot_name:
-                    clean_control_map = control_map_base.replace("FET_", "")
+                    clean_control_map = control_map_name.replace("FET_", "")
                     idc_data_root = r"\\myse02nfcifs\ISMF_InkDot\IDC\Data"
                     tink_folder = os.path.join(idc_data_root, TINK_ID)
                     control_map_folder = os.path.join(tink_folder, clean_control_map)
                     lot_folder_path = os.path.join(control_map_folder, self._wafer_lot_name)
                     os.makedirs(lot_folder_path, exist_ok=True)
-                    logging.info(f"âœ… Lot folder created early: {lot_folder_path}")
+                    logging.info(f"✅ Lot folder created early: {lot_folder_path}")
             except Exception as e:
-                logging.debug(f"âš ï¸ Could not create lot folder: {e}")
+                logging.debug(f"⚠️ Could not create lot folder: {e}")
                 lot_folder_path = None
 
-            cfg_cm = (self.config or {}).get('control_map', {}) if isinstance((self.config or {}).get('control_map', {}), dict) else {}
-            input_root = str(cfg_cm.get('ori_cmap') or r"\\myse01ws2016\Setup_CM").strip()
-            output_root = str(cfg_cm.get('new_cmap') or r"\\myse01ws2016\Setup_CM").strip()
-            input_root = os.path.normpath(os.path.expandvars(os.path.expanduser(input_root)))
-            output_root = os.path.normpath(os.path.expandvars(os.path.expanduser(output_root)))
-            # Read original CMAP from the base folder (FET_xxx), not the visual _IDC one
-            input_path = os.path.join(input_root, control_map_base, 'cmap.xml')
-            # Ensure output folder ends with a single _IDC suffix
-            out_dir = self._ensure_idc_cmap_output_dir(output_root, control_map_base)
+            input_root = r"\\myse01ws2016\Setup_CM"
+            output_root = r"\\myse01ws2016\IDC_CM"
+            input_path = os.path.join(input_root, control_map_name, 'cmap.xml')
+            out_dir = os.path.join(output_root, f"{control_map_name}_IDC")
             output_path = os.path.join(out_dir, 'cmap.xml')
+            os.makedirs(out_dir, exist_ok=True)
             self._idc_cmap_source_path = input_path
 
             gen_w = cols
@@ -9645,7 +7297,7 @@ class MainWindow(QtWidgets.QWidget):
                 x_count = None
 
             self._last_idc_key_pattern_count = x_count if x_count is not None else 0
-            self._update_idc_die_count_label(cols=cols, rows=rows, t_count=0)
+            self._update_idc_die_count_label(cols=cols, rows=rows)
 
             from regenerate_cmap import generate_cmap
             generated_path = None
@@ -9754,83 +7406,53 @@ class MainWindow(QtWidgets.QWidget):
                 except Exception:
                     logging.exception('Failed to post-process generated cmap.xml')
 
-            # Record which base control map we generated for (without visual _IDC)
-            self._idc_cmap_generated_for = control_map_base
+            self._idc_cmap_generated_for = control_map_name
             self._idc_cmap_generated_path = generated_path
-            if generated_path:
-                self._last_idc_t_count = self._count_t_locations_in_cmap(input_path)
-                self._update_idc_die_count_label(cols=cols, rows=rows, t_count=self._last_idc_t_count)
             
-            # Intentionally do not link the live Die Count overlay to this generated file.
-            # The overlay should continue using refs/results only.
-            self._idc_use_generated_cmap_for_live_overlay = False
-            self._displayed_box_states_for_cmap.clear()
-            self._accumulated_insp_marks.clear()
-            self._displayed_boxes_for_cmap = set()
-            
-            # Use stored lot folder path from START_LOT or derive it from the active lot/device/session info.
+            # Use stored lot folder path from START_LOT or use the one created here
             idc_lot_folder = getattr(self, '_idc_lot_folder_path', None) or lot_folder_path
-            if not idc_lot_folder:
-                active_lot = str(getattr(self, '_wafer_lot_name', '') or '').strip()
-                active_device = str(getattr(self, '_wafer_device_name', '') or '').strip()
-                active_map = str(control_map_name or getattr(self, '_wafer_control_map_name', '') or '').strip()
-                if active_lot and active_device and active_map:
-                    clean_control_map = active_map.replace('FET_', '')
-                    base_dir = r"\\myse02nfcifs\ISMF_InkDot\IDC\Data"
-                    idc_lot_folder = os.path.join(base_dir, TINK_ID, clean_control_map, active_device, active_lot)
-                    self._idc_lot_folder_path = idc_lot_folder
-                    logging.info(f"â„¹ï¸ Recovered missing CMAP lot folder path for current session: {idc_lot_folder}")
-
-            logging.info(f"ðŸ” DEBUG: generated_path = {generated_path}")
-            logging.info(f"ðŸ” DEBUG: idc_lot_folder = {idc_lot_folder}")
-            logging.info(f"ðŸ” DEBUG: lot_folder_path = {lot_folder_path}")
-
+            
+            logging.info(f"🔍 DEBUG: generated_path = {generated_path}")
+            logging.info(f"🔍 DEBUG: idc_lot_folder = {idc_lot_folder}")
+            logging.info(f"🔍 DEBUG: lot_folder_path = {lot_folder_path}")
+            
             # AGGRESSIVELY save CMAP to lot folder if session is active
-            if generated_path:
+            if generated_path and idc_lot_folder:
                 try:
-                    report_helper = EndLotCommand(config=self.config, main_window=self)
-                    t_report_path = self._get_or_create_idc_t_locations_report(
-                        report_helper,
-                        input_path,
-                        generated_path,
-                    )
-                    self._last_generated_t_locations_report = t_report_path
-                except Exception:
-                    logging.exception('Failed to update wafer_t_locations.txt in Active Die Location')
-                    self._last_generated_t_locations_report = None
+                    import shutil
+                    
+                    # Verify generated file exists
+                    if not os.path.exists(generated_path):
+                        logging.error(f"❌ Generated CMAP file does NOT exist: {generated_path}")
+                    else:
+                        logging.info(f"✓ Generated CMAP file exists: {generated_path}")
+                    
+                    # Verify lot folder exists
+                    if not os.path.isdir(idc_lot_folder):
+                        logging.error(f"❌ Lot folder does NOT exist: {idc_lot_folder}")
+                        os.makedirs(idc_lot_folder, exist_ok=True)
+                        logging.info(f"✓ Created lot folder: {idc_lot_folder}")
+                    else:
+                        logging.info(f"✓ Lot folder exists: {idc_lot_folder}")
+                    
+                    # COPY cmap.xml into lot folder
+                    result_cmap_path = os.path.join(idc_lot_folder, 'cmap.xml')
+                    shutil.copy2(generated_path, result_cmap_path)
 
-                if not idc_lot_folder:
-                    logging.info(f"â„¹ï¸ Skip CMAP copy: no active lot folder yet for generated file {generated_path}")
-                else:
-                    try:
-                        if not os.path.exists(generated_path):
-                            logging.error(f"âŒ Generated CMAP file does NOT exist: {generated_path}")
-                        else:
-                            logging.info(f"âœ“ Generated CMAP file exists: {generated_path}")
-
-                        if not os.path.isdir(idc_lot_folder):
-                            logging.info(f"â„¹ï¸ Lot folder not found; creating it before CMAP copy: {idc_lot_folder}")
-                            os.makedirs(idc_lot_folder, exist_ok=True)
-                            logging.info(f"âœ“ Created lot folder: {idc_lot_folder}")
-                        else:
-                            logging.info(f"âœ“ Lot folder exists: {idc_lot_folder}")
-
-                        result_cmap_path = os.path.join(idc_lot_folder, 'cmap.xml')
-                        shutil.copy2(generated_path, result_cmap_path)
-
-                        if os.path.exists(result_cmap_path):
-                            file_size = os.path.getsize(result_cmap_path)
-                            logging.info(f"ðŸŽ‰ SUCCESS: cmap.xml COPIED to lot folder!")
-                            logging.info(f"   Path: {result_cmap_path}")
-                            logging.info(f"   Size: {file_size} bytes")
-                        else:
-                            logging.error(f"âŒ FAILED: cmap.xml was NOT copied to lot folder: {result_cmap_path}")
-                    except Exception as e:
-                        logging.error(f"âŒ ERROR copying CMAP to lot folder: {e}")
-                        import traceback
-                        logging.error(traceback.format_exc())
+                    # VERIFY copy succeeded
+                    if os.path.exists(result_cmap_path):
+                        file_size = os.path.getsize(result_cmap_path)
+                        logging.info(f"🎉 SUCCESS: cmap.xml COPIED to lot folder!")
+                        logging.info(f"   Path: {result_cmap_path}")
+                        logging.info(f"   Size: {file_size} bytes")
+                    else:
+                        logging.error(f"❌ FAILED: cmap.xml was NOT copied to lot folder: {result_cmap_path}")
+                except Exception as e:
+                    logging.error(f"❌ ERROR copying CMAP to lot folder: {e}")
+                    import traceback
+                    logging.error(traceback.format_exc())
             else:
-                logging.warning(f"âš ï¸ CMAP generation did not return a valid path; skip copy to lot folder")
+                logging.warning(f"⚠️ CANNOT copy CMAP: generated_path={generated_path}, idc_lot_folder={idc_lot_folder}")
 
             # NOTE: Skipping automatic CMAP PNG snapshot during generation.
             # Previously the code saved a PNG at the
@@ -9839,147 +7461,12 @@ class MainWindow(QtWidgets.QWidget):
             # we only copy the generated cmap.xml here and defer PNG saving
             # to the START_WAFER/END_LOT flows.
             if idc_lot_folder and generated_path:
-                logging.info("â„¹ï¸ Skipping automatic CMAP PNG save during idc_generate (prevent duplicates)")
-            # After generating the cmap.xml, populate CMAP canvas greyscale values
-            try:
-                # Use the latest displayed frame if available to compute greyscale stats
-                frame_for_measure = getattr(self, 'last_drawn', None)
-                if frame_for_measure is None:
-                    logging.debug('No recent frame available to compute greyscale values for generated CMAP')
-                else:
-                    # Ensure refs exist to compute boxes
-                    ref1 = getattr(self, '_saved_ref_box1', None)
-                    ref2 = getattr(self, '_saved_ref_box2', None)
-                    ref3 = getattr(self, '_saved_ref_box3', None)
-                    if not ref1:
-                        logging.debug('Ref1 missing; cannot compute generated CMAP box greyscale values')
-                    else:
-                        try:
-                            # Reuse the IDC box computation logic (tile using ref1/ref2/ref3)
-                            H, W = frame_for_measure.shape[:2]
-
-                            r1x1, r1y1, r1x2, r1y2 = map(float, ref1)
-                            if ref2:
-                                r2x1, r2y1, r2x2, r2y2 = map(float, ref2)
-                                raw_x_gap = r2x1 - r1x2
-                            else:
-                                raw_x_gap = 0.0
-                            if ref3:
-                                r3x1, r3y1, r3x2, r3y2 = map(float, ref3)
-                                raw_y_gap = r3y1 - r1y2
-                            else:
-                                raw_y_gap = 0.0
-
-                            box_width = max(1.0, r1x2 - r1x1)
-                            box_height = max(1.0, r1y2 - r1y1)
-
-                            x_step = box_width + (raw_x_gap if raw_x_gap >= 0.0 else 0.0)
-                            y_step = box_height + (raw_y_gap if raw_y_gap >= 0.0 else 0.0)
-
-                            boxes = []
-                            sel_count = getattr(self, '_selected_ref_count', None)
-                            if isinstance(sel_count, int) and sel_count in (1, 2):
-                                for col_idx in range(sel_count):
-                                    x = r1x1 + col_idx * x_step
-                                    y = r1y1
-                                    if x + box_width <= W and y + box_height <= H and x >= 0 and y >= 0:
-                                        boxes.append((int(round(x)), int(round(y)), int(round(x + box_width)), int(round(y + box_height))))
-                            else:
-                                y = r1y1
-                                while y + box_height <= H:
-                                    x = r1x1
-                                    while x + box_width <= W:
-                                        boxes.append((int(round(x)), int(round(y)), int(round(x + box_width)), int(round(y + box_height))))
-                                        x += x_step
-                                    y += y_step
-
-                            if not boxes:
-                                logging.debug('Generated cmap: no boxes computed from refs for greyscale population')
-                            else:
-                                # Prepare grayscale image and selected pixel thresholds
-                                if len(frame_for_measure.shape) == 3:
-                                    measure_gray = cv2.cvtColor(frame_for_measure.copy(), cv2.COLOR_BGR2GRAY)
-                                else:
-                                    measure_gray = frame_for_measure.copy()
-
-                                intensity_min = int(getattr(self, '_range_slider_min', GREYSCALE_INTENSITY_MIN_DEFAULT))
-                                intensity_max = int(getattr(self, '_range_slider_max', GREYSCALE_INTENSITY_MAX_DEFAULT))
-                                selected_min_px = max(0, int(255 * (1 - intensity_max / 100.0)))
-                                selected_max_px = min(255, int(255 * (1 - intensity_min / 100.0)))
-
-                                cols = len(set([bx for bx, _, _, _ in boxes]))
-                                greyscale_results = getattr(self, '_die_count_greyscale_results', {})
-
-                                # Populate canvas greyscale values so CMAP window shows immediately
-                                try:
-                                    self._populate_generated_cmap_box_values(boxes, cols, greyscale_results, measure_gray, selected_min_px, selected_max_px)
-                                    logging.info('Populated CMAP canvas greyscale values after cmap generation')
-                                except Exception:
-                                    logging.exception('Failed populating CMAP greyscale values after generation')
-                        except Exception:
-                            logging.exception('Error computing boxes for generated CMAP greyscale population')
-            except Exception:
-                logging.exception('Unexpected error while attempting to populate CMAP greyscale values after generation')
-
+                logging.info("ℹ️ Skipping automatic CMAP PNG save during idc_generate (prevent duplicates)")
+            
             return generated_path
         except Exception:
             logging.exception('Failed to generate IDC cmap now')
             return None
-
-    def update_cmap_greyscale_values(self, col: int, row: int, intensity_min_or_single, intensity_max: float = None, coverage_pct: float = None):
-        """Update greyscale intensity and coverage values displayed on CMAP canvas.
-        
-        Supports two calling formats:
-        1. update_cmap_greyscale_values(col, row, intensity_min, intensity_max, coverage)
-           - Displays: {65%-70%} C:92%
-        2. update_cmap_greyscale_values(col, row, intensity, coverage)
-           - Displays: {85%} C:92%
-        
-        Args:
-            col: Column index (0-based)
-            row: Row index (0-based)
-            intensity_min_or_single: Intensity minimum (if intensity_max provided) or single value
-            intensity_max: Intensity maximum (optional)
-            coverage_pct: Coverage percentage (optional if using format 1)
-        """
-        try:
-            if hasattr(self, '_cmap_viz_window') and self._cmap_viz_window is not None and hasattr(self._cmap_viz_window, 'canvas'):
-                self._cmap_viz_window.canvas.set_greyscale_values(col, row, intensity_min_or_single, intensity_max, coverage_pct)
-        except Exception as e:
-            logging.debug(f"Could not update CMAP greyscale values: {e}")
-
-    def _populate_generated_cmap_box_values(self, boxes: list, cols: int, greyscale_results: dict, measure_gray, selected_min_px: int, selected_max_px: int):
-        """Populate the CMAP canvas with intensity/coverage text for all generated boxes immediately."""
-        try:
-            if not hasattr(self, '_cmap_viz_window') or self._cmap_viz_window is None:
-                return
-            canvas = getattr(self._cmap_viz_window, 'canvas', None)
-            if canvas is None:
-                return
-
-            canvas.greyscale_values.clear()
-            for idx, (ax1, ay1, ax2, ay2) in enumerate(boxes):
-                row_idx = idx // cols
-                col_idx = idx % cols
-
-                roi = measure_gray[ay1:ay2, ax1:ax2] if measure_gray is not None else None
-                if roi is None or roi.size == 0:
-                    continue
-
-                p5, p95 = np.percentile(roi, [5, 95])
-                pct_a = (1.0 - (float(p5) / 255.0)) * 100.0
-                pct_b = (1.0 - (float(p95) / 255.0)) * 100.0
-                rng_min = int(round(min(pct_a, pct_b)))
-                rng_max = int(round(max(pct_a, pct_b)))
-
-                matching = np.sum((roi >= selected_min_px) & (roi <= selected_max_px))
-                coverage = (float(matching) / float(roi.size)) * 100.0 if roi.size > 0 else 0.0
-
-                canvas.set_greyscale_values(col_idx, row_idx, rng_min, rng_max, float(coverage))
-
-            canvas.update()
-        except Exception:
-            logging.exception('Failed to populate generated CMAP box values')
 
     def _save_cmap_visualization_to_lot(self, lot_folder_path: str, cmap_xml_path: str, box_states: dict = None, marked_cells: set = None, viz_filename: str = 'cmap_visualization.png', svg_filename: str | None = 'cmap_visualization.svg'):
         """Save CMAP visualization image to lot folder.
@@ -9992,7 +7479,7 @@ class MainWindow(QtWidgets.QWidget):
         """
         try:
             if not cmap_xml_path:
-                logging.warning("âš ï¸ Missing cmap.xml path for CMAP visualization save")
+                logging.warning("⚠️ Missing cmap.xml path for CMAP visualization save")
                 return
 
             # If lot folder path isn't provided, attempt to resolve via helper or
@@ -10027,7 +7514,7 @@ class MainWindow(QtWidgets.QWidget):
                     if pixmap and not pixmap.isNull():
                         if pixmap.save(viz_path, 'PNG'):
                             saved = True
-                            logging.info(f"ðŸ“Š Saved live CMAP canvas snapshot to: {viz_path}")
+                            logging.info(f"📊 Saved live CMAP canvas snapshot to: {viz_path}")
                             if svg_filename:
                                 try:
                                     self._save_cmap_visualization_svg_to_lot(
@@ -10041,7 +7528,7 @@ class MainWindow(QtWidgets.QWidget):
                                         marked_cells=getattr(live_canvas, 'hidden_cells_from_insp', set())
                                     )
                                 except Exception as e:
-                                    logging.warning(f"âš ï¸ Failed to save live CMAP SVG to {lot_folder_path}: {e}")
+                                    logging.warning(f"⚠️ Failed to save live CMAP SVG to {lot_folder_path}: {e}")
                     if not saved and live_canvas.size().isValid() and not live_canvas.size().isEmpty():
                         qimg = QtGui.QImage(live_canvas.size(), QtGui.QImage.Format_ARGB32)
                         qimg.fill(QtCore.Qt.white)
@@ -10050,7 +7537,7 @@ class MainWindow(QtWidgets.QWidget):
                         painter.end()
                         if qimg.save(viz_path, 'PNG'):
                             saved = True
-                            logging.info(f"ðŸ“Š Saved rendered live CMAP canvas snapshot to: {viz_path}")
+                            logging.info(f"📊 Saved rendered live CMAP canvas snapshot to: {viz_path}")
                             if svg_filename:
                                 try:
                                     self._save_cmap_visualization_svg_to_lot(
@@ -10064,13 +7551,13 @@ class MainWindow(QtWidgets.QWidget):
                                         marked_cells=getattr(live_canvas, 'hidden_cells_from_insp', set())
                                     )
                                 except Exception as e:
-                                    logging.warning(f"âš ï¸ Failed to save live CMAP SVG to {lot_folder_path}: {e}")
+                                    logging.warning(f"⚠️ Failed to save live CMAP SVG to {lot_folder_path}: {e}")
                     if saved:
                         return
                     if not saved:
-                        logging.warning(f"âš ï¸ Live CMAP canvas snapshot attempt failed: {viz_path}")
+                        logging.warning(f"⚠️ Live CMAP canvas snapshot attempt failed: {viz_path}")
                 except Exception as e:
-                    logging.warning(f"âš ï¸ Live CMAP canvas render failed: {e}")
+                    logging.warning(f"⚠️ Live CMAP canvas render failed: {e}")
 
             # Render CMAP to image using parsed XML and current state if the live canvas wasn't saved.
             if not saved:
@@ -10186,7 +7673,7 @@ class MainWindow(QtWidgets.QWidget):
             # Save as PNG with aggressive verification
             viz_path = os.path.join(lot_folder_path, viz_filename)
             
-            logging.info(f"ðŸ“Š Saving CMAP visualization to: {viz_path}")
+            logging.info(f"📊 Saving CMAP visualization to: {viz_path}")
             saved = False
             try:
                 # Ensure parent dir exists
@@ -10194,7 +7681,7 @@ class MainWindow(QtWidgets.QWidget):
                 img.save(viz_path, 'PNG')
                 saved = os.path.exists(viz_path)
             except Exception as e:
-                logging.warning(f"âš ï¸ Primary save failed for {viz_path}: {e}")
+                logging.warning(f"⚠️ Primary save failed for {viz_path}: {e}")
 
             # If primary save failed, attempt fallback to local YOLO_snapshots under APP_DIR
             if not saved:
@@ -10207,25 +7694,25 @@ class MainWindow(QtWidgets.QWidget):
                     os.makedirs(fallback_dir, exist_ok=True)
                     fallback_path = os.path.join(fallback_dir, viz_filename)
                     img.save(fallback_path, 'PNG')
-                    logging.info(f"ðŸ“Œ Fallback: CMAP visualization saved to local path: {fallback_path}")
+                    logging.info(f"📌 Fallback: CMAP visualization saved to local path: {fallback_path}")
                     # Use fallback path for subsequent processing
                     viz_path = fallback_path
                     lot_folder_path = fallback_dir
                     saved = True
                 except Exception as e:
-                    logging.error(f"âŒ Fallback save also failed: {e}")
+                    logging.error(f"❌ Fallback save also failed: {e}")
 
             # Also save interactive SVG if requested (use final viz folder)
             if svg_filename and saved:
                 try:
                     self._save_cmap_visualization_svg_to_lot(lot_folder_path, grid_data, cell_size, ruler_width, ruler_height, svg_filename=svg_filename)
                 except Exception as e:
-                    logging.warning(f"âš ï¸ Failed to save CMAP SVG to {lot_folder_path}: {e}")
+                    logging.warning(f"⚠️ Failed to save CMAP SVG to {lot_folder_path}: {e}")
             
             # VERIFY PNG file was saved
             if os.path.exists(viz_path):
                 file_size = os.path.getsize(viz_path)
-                logging.info(f"ðŸŽ‰ SUCCESS: {viz_filename} SAVED!")
+                logging.info(f"🎉 SUCCESS: {viz_filename} SAVED!")
                 logging.info(f"   Path: {viz_path}")
                 logging.info(f"   Size: {file_size} bytes")
 
@@ -10246,12 +7733,12 @@ class MainWindow(QtWidgets.QWidget):
                 try:
                     self._record_cmap_save(lot_folder_path, viz_filename, green_count, red_count, 0)
                 except Exception as e:
-                    logging.warning(f"âš ï¸ Failed to record CMAP save to lot summary: {e}")
+                    logging.warning(f"⚠️ Failed to record CMAP save to lot summary: {e}")
             else:
-                logging.error(f"âŒ FAILED: {viz_filename} was NOT saved to: {viz_path}")
+                logging.error(f"❌ FAILED: {viz_filename} was NOT saved to: {viz_path}")
             
         except Exception as e:
-            logging.error(f"âŒ ERROR saving CMAP visualization: {e}")
+            logging.error(f"❌ ERROR saving CMAP visualization: {e}")
             import traceback
             logging.error(traceback.format_exc())
 
@@ -10271,20 +7758,11 @@ class MainWindow(QtWidgets.QWidget):
         return None
 
     def _load_idc_original_cmap_grid(self, control_map_name: str) -> list:
-        """Load original CMAP grid rows from the configured Setup_CM path for accurate visualization colors."""
+        """Load original CMAP grid rows from Setup_CM for accurate visualization colors."""
         try:
             if not control_map_name:
                 return []
-            # strip visual _IDC suffix if present when resolving original CMAP
-            cm = str(control_map_name).strip()
-            if cm.upper().endswith('_IDC'):
-                cm_lookup = cm[:-4]
-            else:
-                cm_lookup = cm
-            cfg_cm = (self.config or {}).get('control_map', {}) if isinstance((self.config or {}).get('control_map', {}), dict) else {}
-            ori_root = str(cfg_cm.get('ori_cmap') or r"\\myse01ws2016\Setup_CM").strip()
-            ori_root = os.path.normpath(os.path.expandvars(os.path.expanduser(ori_root)))
-            original_cmap_path = os.path.join(ori_root, cm_lookup, 'cmap.xml')
+            original_cmap_path = os.path.join(r"\\myse01ws2016\Setup_CM", control_map_name, 'cmap.xml')
             if not os.path.exists(original_cmap_path):
                 logging.debug(f"Original CMAP not found at: {original_cmap_path}")
                 return []
@@ -10295,7 +7773,7 @@ class MainWindow(QtWidgets.QWidget):
             if data_elem is None:
                 return []
             rows = [row_elem.text or "" for row_elem in data_elem.findall('row')]
-            logging.info(f"âœ… Loaded original CMAP grid for {control_map_name}: {len(rows)} rows")
+            logging.info(f"✅ Loaded original CMAP grid for {control_map_name}: {len(rows)} rows")
             return rows
         except Exception as e:
             logging.debug(f"Failed to load original CMAP grid for {control_map_name}: {e}")
@@ -10378,14 +7856,14 @@ class MainWindow(QtWidgets.QWidget):
 
             if os.path.exists(svg_path):
                 file_size = os.path.getsize(svg_path)
-                logging.info(f"ðŸŽ‰ SUCCESS: cmap_visualization.svg SAVED!")
+                logging.info(f"🎉 SUCCESS: cmap_visualization.svg SAVED!")
                 logging.info(f"   Path: {svg_path}")
                 logging.info(f"   Size: {file_size} bytes")
             else:
-                logging.error(f"âŒ FAILED: cmap_visualization.svg was NOT saved to: {svg_path}")
+                logging.error(f"❌ FAILED: cmap_visualization.svg was NOT saved to: {svg_path}")
 
         except Exception as e:
-            logging.error(f"âŒ ERROR saving CMAP visualization SVG: {e}")
+            logging.error(f"❌ ERROR saving CMAP visualization SVG: {e}")
             import traceback
             logging.error(traceback.format_exc())
 
@@ -10541,15 +8019,6 @@ class MainWindow(QtWidgets.QWidget):
             if img is None or ref1_box is None:
                 return
 
-            # If the user explicitly selected only 1 or 2 reference boxes,
-            # avoid generating a full centered grid here (deprecated path).
-            sel_count = getattr(self, '_selected_ref_count', None)
-            if sel_count is None and hasattr(self, 'main_window'):
-                sel_count = getattr(self.main_window, '_selected_ref_count', None)
-            if isinstance(sel_count, int) and sel_count in (1, 2):
-                logging.debug(f"Skipping deprecated centered grid: selected_ref_count={sel_count}")
-                return
-
             H, W = img.shape[:2]
             x1, y1, x2, y2 = map(float, ref1_box)
 
@@ -10628,8 +8097,7 @@ class MainWindow(QtWidgets.QWidget):
             # Draw visible ref-style rectangles for the Die Count grid.
             default_color = (255, 0, 0)      # blue for initial grid cells after the yellow ref is drawn
             pass_color = (0, 180, 0)         # green (BGR)
-            # For coverage below threshold, use BLUE (BGR=(255,0,0)) instead of red
-            fail_color = (255, 0, 0)         # blue (BGR) for low-coverage / missing
+            fail_color = (255, 0, 0)         # blue (BGR) for failing boxes
             ignore_color = (255, 0, 0)       # blue (BGR) for ignored cells below the coverage min
             # Match the grid line thickness to the Ref1 box thickness.
             thickness = max(1, int(getattr(self, 'BOX_THICK', 1)))
@@ -10649,76 +8117,33 @@ class MainWindow(QtWidgets.QWidget):
             
             # Get greyscale results for Die Count mode (if available)
             greyscale_results = getattr(self, '_die_count_greyscale_results', {})
-
-            # Populate CMAP canvas greyscale values for all generated boxes
-            try:
-                cols = len(set([bx for bx, _, _, _ in cells])) if cells else 0
-                # Ensure the CMAP canvas updates with latest frame-derived values
-                if cols > 0:
-                    # This will clear and set `canvas.greyscale_values` when a live canvas exists
-                    try:
-                        self._populate_generated_cmap_box_values(cells, cols, greyscale_results, measure_gray, selected_min_px, selected_max_px)
-                    except Exception:
-                        logging.debug('Failed to populate CMAP canvas during live grid draw', exc_info=True)
-            except Exception:
-                logging.debug('Error preparing CMAP population during grid draw', exc_info=True)
-            inspection_result_states = getattr(self, '_die_count_inspection_result_states', {})
             pass_count = 0
             fail_count = 0
             ignored_count = 0
             
             for idx, (ax1, ay1, ax2, ay2) in enumerate(cells):
+                # Check if this cell has greyscale failure/ignore/pass state
                 cell_color = default_color
                 coverage = None
                 cell_state = None
                 if idx in greyscale_results:
                     cell_state, coverage = greyscale_results[idx]
-                    min_thresh = float(getattr(self, '_coverage_range_min', 0.0))
-                    max_thresh = float(getattr(self, '_coverage_range_max', 0.0))
-                    if coverage is None:
-                        coverage = 0.0
-
-                    state = classify_greyscale_coverage_state(coverage, min_thresh, max_thresh)
-                    if state == 'missing':
-                        # Treat 'missing' as IGNORE (blue) per new IDC rules
-                        cell_color = ignore_color
+                    if cell_state == 'missing':
+                        cell_color = fail_color
                         thickness_cell = thickness
-                        ignored_count += 1
-                    elif state == 'pass':
+                        fail_count += 1
+                    elif cell_state == 'pass':
                         cell_color = pass_color
                         thickness_cell = thickness
                         pass_count += 1
-                    else:
+                    elif cell_state == 'ignored':
                         cell_color = ignore_color
                         thickness_cell = thickness
-                        ignored_count += 1
+                    else:
+                        cell_color = default_color
+                        thickness_cell = thickness
                 else:
-                    # If there is no stored greyscale result for this box, derive it from current ROI
-                    coverage = 0.0
-                    try:
-                        roi = measure_gray[int(ay1):int(ay2), int(ax1):int(ax2)]
-                        if roi.size > 0:
-                            matching = np.sum((roi >= selected_min_px) & (roi <= selected_max_px))
-                            coverage = (float(matching) / float(roi.size)) * 100.0
-                    except Exception:
-                        coverage = 0.0
-
-                    min_thresh = float(getattr(self, '_coverage_range_min', 0.0))
-                    max_thresh = float(getattr(self, '_coverage_range_max', 0.0))
-                    state = classify_greyscale_coverage_state(coverage, min_thresh, max_thresh)
-                    if state == 'missing':
-                        # Treat 'missing' as IGNORE (blue) per new IDC rules
-                        cell_color = ignore_color
-                        thickness_cell = thickness
-                        ignored_count += 1
-                    elif state == 'pass':
-                        cell_color = pass_color
-                        thickness_cell = thickness
-                        pass_count += 1
-                    else:
-                        cell_color = ignore_color
-                        thickness_cell = thickness
-                        ignored_count += 1
+                    thickness_cell = thickness
 
                 cv2.rectangle(
                     img,
@@ -10729,9 +8154,8 @@ class MainWindow(QtWidgets.QWidget):
                     cv2.LINE_AA,
                 )
 
-                # Keep the live Die Count overlay lightweight by only drawing
-                # per-cell greyscale text when explicitly enabled.
-                if getattr(self, '_show_die_count_cell_stats', False):
+                # Show live per-cell greyscale stats for missing cells only
+                if cell_state == 'missing':
                     try:
                         roi = measure_gray[int(ay1):int(ay2), int(ax1):int(ax2)]
                         if roi.size > 0:
@@ -10793,14 +8217,8 @@ class MainWindow(QtWidgets.QWidget):
         except Exception:
             logging.exception("Failed to draw centered grid from Ref1")
 
-    def _should_use_generated_cmap_for_live_overlay(self) -> bool:
-        """Return whether the live Die Count overlay should consume the generated CMAP file."""
-        return bool(getattr(self, '_idc_use_generated_cmap_for_live_overlay', False))
-
     def _load_idc_cmap_active_cells(self, cmap_path, cols, rows):
         """Load the generated IDC cmap and return active X cell coordinates."""
-        if not self._should_use_generated_cmap_for_live_overlay():
-            return None
         if not cmap_path or not os.path.exists(cmap_path) or cols <= 0 or rows <= 0:
             return None
 
@@ -10860,9 +8278,7 @@ class MainWindow(QtWidgets.QWidget):
         if not control_map_name:
             return None
         try:
-            cfg_cm = (self.config or {}).get('control_map', {}) if isinstance((self.config or {}).get('control_map', {}), dict) else {}
-            ori_root = str(cfg_cm.get('ori_cmap') or r"\\myse01ws2016\Setup_CM").strip()
-            ori_root = os.path.normpath(os.path.expandvars(os.path.expanduser(ori_root)))
+            ori_root = r"\\myse01ws2016\Setup_CM"
             input_path = os.path.join(ori_root, control_map_name, 'cmap.xml')
             return self._load_idc_cmap_matrix(input_path)
         except Exception:
@@ -10932,7 +8348,7 @@ class MainWindow(QtWidgets.QWidget):
 
         return col, row
 
-    def _draw_idc_grid(self, img, ref1_box, ref2_box, ref3_box, draw_stats: bool = False):
+    def _draw_idc_grid(self, img, ref1_box, ref2_box, ref3_box):
         """Generate and draw boxes based on 3 reference boxes in IDC mode with greyscale analysis.
         
         Box generation logic:
@@ -10965,122 +8381,38 @@ class MainWindow(QtWidgets.QWidget):
             raw_x_gap = r2x1 - r1x2
             raw_y_gap = r3y1 - r1y2
 
-            # Avoid spamming identical warnings every frame. Only warn when the
-            # measured raw gap changes noticeably from the last frame.
-            prev_x = getattr(self, '_last_idc_raw_x_gap', None)
-            prev_y = getattr(self, '_last_idc_raw_y_gap', None)
-            _gap_change_thresh = 0.5
-
             if raw_x_gap < 0.0:
                 x_step = box_width
-                # Negative gaps are often a normal fallback case when the selected
-                # references are not perfectly aligned; warn only for materially
-                # large or changing gaps, not for every redraw cycle.
-                gap_is_significant = abs(raw_x_gap) > 25.0
-                if gap_is_significant and (prev_x is None or abs(raw_x_gap - prev_x) > _gap_change_thresh):
-                    logging.warning(
-                        f"IDC refs horizontally invalid (raw_x_gap={raw_x_gap:.1f}), using box_width={box_width:.1f}"
-                    )
+                logging.warning(
+                    f"IDC refs horizontally invalid (raw_x_gap={raw_x_gap:.1f}), using box_width={box_width:.1f}"
+                )
             else:
                 x_step = box_width + raw_x_gap
 
             if raw_y_gap < 0.0:
                 y_step = box_height
-                gap_is_significant = abs(raw_y_gap) > 25.0
-                if gap_is_significant and (prev_y is None or abs(raw_y_gap - prev_y) > _gap_change_thresh):
-                    logging.warning(
-                        f"IDC refs vertically invalid (raw_y_gap={raw_y_gap:.1f}), using box_height={box_height:.1f}"
-                    )
+                logging.warning(
+                    f"IDC refs vertically invalid (raw_y_gap={raw_y_gap:.1f}), using box_height={box_height:.1f}"
+                )
             else:
                 y_step = box_height + raw_y_gap
 
-            # Save last observed gaps for change detection in subsequent frames.
-            try:
-                self._last_idc_raw_x_gap = float(raw_x_gap)
-                self._last_idc_raw_y_gap = float(raw_y_gap)
-            except Exception:
-                # Non-critical: ignore failures to store historical values.
-                pass
-
             logging.debug(
-                f"IDC boxes: size={box_width:.1f}Ã—{box_height:.1f}, x_step={x_step:.1f}, y_step={y_step:.1f}, raw_x_gap={raw_x_gap:.1f}, raw_y_gap={raw_y_gap:.1f}"
-            )
-
-            # Show the real box size and the gap between boxes on the live video.
-            gap_x = max(0.0, x_step - box_width)
-            gap_y = max(0.0, y_step - box_height)
-            overlay_text = f"Box={int(round(box_width))}x{int(round(box_height))}  GapX={int(round(gap_x))}  GapY={int(round(gap_y))}"
-            cv2.putText(
-                img,
-                overlay_text,
-                (12, 24),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (255, 255, 255),
-                1,
-                cv2.LINE_AA,
+                f"IDC boxes: size={box_width:.1f}×{box_height:.1f}, x_step={x_step:.1f}, y_step={y_step:.1f}, raw_x_gap={raw_x_gap:.1f}, raw_y_gap={raw_y_gap:.1f}"
             )
 
             # Generate boxes tiling across the frame
             boxes = []
+            y = r1y1
+            while y + box_height <= H:
+                x = r1x1
+                while x + box_width <= W:
+                    boxes.append((int(round(x)), int(round(y)), int(round(x + box_width)), int(round(y + box_height))))
+                    x += x_step
+                y += y_step
 
-            # If the user selected only 1 or 2 reference boxes, avoid generating
-            # a full tiled grid (which can produce many small cells when Ref1
-            # is small). Instead, only create the top-row inspection boxes at the
-            # expected column positions (X0Y0, X1Y0).
-            sel_count = getattr(self, '_selected_ref_count', None)
-            if sel_count is None and hasattr(self, 'main_window'):
-                sel_count = getattr(self.main_window, '_selected_ref_count', None)
-
-            if isinstance(sel_count, int) and sel_count in (1, 2):
-                # Only generate top-row boxes (row 0) up to sel_count columns.
-                for col_idx in range(sel_count):
-                    x = r1x1 + col_idx * x_step
-                    y = r1y1
-                    if x + box_width <= W and y + box_height <= H and x >= 0 and y >= 0:
-                        box = (int(round(x)), int(round(y)), int(round(x + box_width)), int(round(y + box_height)))
-                        if self._is_box_in_roi(box):
-                            boxes.append(box)
-                logging.debug(f"Generated {len(boxes)} top-row inspection boxes for selected_ref_count={sel_count}")
-            else:
-                y = r1y1
-                while y + box_height <= H:
-                    x = r1x1
-                    while x + box_width <= W:
-                        box = (int(round(x)), int(round(y)), int(round(x + box_width)), int(round(y + box_height)))
-                        if self._is_box_in_roi(box):
-                            boxes.append(box)
-                        x += x_step
-                    y += y_step
-            # If the user selected to draw only 1 or 2 reference boxes, restrict
-            # the generated inspection boxes to the first N boxes on the top row
-            # (X0Y0, X1Y0). When selection is 3 or None, keep the full grid.
-            try:
-                sel_count = getattr(self, '_selected_ref_count', None)
-                if sel_count is None and hasattr(self, 'main_window'):
-                    sel_count = getattr(self.main_window, '_selected_ref_count', None)
-                if isinstance(sel_count, int) and sel_count in (1, 2):
-                    # Determine number of columns in full grid
-                    full_cols = len(set([bx for bx, _, _, _ in boxes])) if boxes else 0
-                    if full_cols <= 0:
-                        logging.debug('IDC grid: no full columns detected when applying selected_ref_count filter')
-                    else:
-                        filtered = []
-                        for idx, box in enumerate(boxes):
-                            row_idx = idx // full_cols
-                            col_idx = idx % full_cols
-                            # Keep only top-row boxes whose column index is < sel_count
-                            if row_idx == 0 and col_idx < sel_count:
-                                filtered.append(box)
-                        boxes = filtered
-                        logging.info(f"Applied selected_ref_count={sel_count}: reduced generated boxes to {len(boxes)} top-row boxes")
-            except Exception:
-                logging.exception('Failed to apply selected_ref_count filtering to IDC grid')
-
-            # Final safety filter: a generated box must be fully inside the ROI.
-            boxes = [box for box in boxes if self._is_box_in_roi(box)]
             if len(boxes) < 1:
-                logging.warning("IDC grid: Generated no boxes inside the ROI, skipping draw")
+                logging.warning("IDC grid: Generated no boxes, skipping draw")
                 return
 
             # Prepare grayscale source for intensity/coverage analysis
@@ -11097,7 +8429,18 @@ class MainWindow(QtWidgets.QWidget):
             
             # Get greyscale results for Die Count mode (if available)
             greyscale_results = getattr(self, '_die_count_greyscale_results', {})
-            inspection_result_states = getattr(self, '_die_count_inspection_result_states', {})
+
+            # Populate CMAP canvas greyscale values for all generated boxes so
+            # users always see range/intensity/coverage without needing INSP.
+            try:
+                cols = len(set([bx for bx, _, _, _ in boxes])) if boxes else 0
+                if cols > 0:
+                    try:
+                        self._populate_generated_cmap_box_values(boxes, cols, greyscale_results, measure_gray, selected_min_px, selected_max_px)
+                    except Exception:
+                        logging.debug('Failed to populate CMAP canvas during live grid draw', exc_info=True)
+            except Exception:
+                logging.debug('Error preparing CMAP population during grid draw', exc_info=True)
             
             cols = len(set([bx for bx, _, _, _ in boxes]))
             rows = len(set([by for _, by, _, _ in boxes]))
@@ -11118,8 +8461,7 @@ class MainWindow(QtWidgets.QWidget):
             # Draw the generated boxes with greyscale analysis
             default_color = (255, 0, 0)      # Blue for boxes
             pass_color = (0, 180, 0)         # Green for passing boxes
-            # Use BLUE (BGR=(255,0,0)) for low-coverage / missing boxes instead of RED
-            fail_color = (255, 0, 0)         # Blue for failing/low-coverage boxes
+            fail_color = (0, 0, 255)         # Red for failing boxes
             ignore_color = (255, 0, 0)       # Blue for ignored boxes (coverage too low)
             highlight_color = (0, 255, 255)  # Yellow highlight for selected POS
             thickness = max(1, int(getattr(self, 'BOX_THICK', 1)))
@@ -11143,6 +8485,7 @@ class MainWindow(QtWidgets.QWidget):
                 
                 # Track this box's grid coordinate as displayed
                 displayed_box_coords.add((col_idx, row_idx))
+                # Check if this box has greyscale failure/ignore/pass state
                 cell_color = default_color
                 coverage = None
                 cell_state = None
@@ -11150,79 +8493,25 @@ class MainWindow(QtWidgets.QWidget):
 
                 if idx in greyscale_results:
                     cell_state, coverage = greyscale_results[idx]
-                    min_thresh = float(getattr(self, '_coverage_range_min', 0.0))
-                    max_thresh = float(getattr(self, '_coverage_range_max', 0.0))
-                    if coverage is None:
-                        coverage = 0.0
-
-                    state = classify_greyscale_coverage_state(coverage, min_thresh, max_thresh)
-                    if state == 'missing':
+                    if cell_state == 'missing':
                         # Treat missing as IGNORE (blue)
                         cell_color = ignore_color
                         ignored_count += 1
                         box_state = 'ignore'
-                    elif state == 'pass':
+                    elif cell_state == 'pass':
                         cell_color = pass_color
                         pass_count += 1
                         box_state = 'pass'
-                    else:
+                    elif cell_state == 'ignored':
                         cell_color = ignore_color
                         ignored_count += 1
                         box_state = 'ignore'
                 else:
-                    # If no greyscale result exists for this box, fallback to direct ROI coverage.
-                    coverage = 0.0
-                    try:
-                        roi = measure_gray[ay1:ay2, ax1:ax2]
-                        if roi.size > 0:
-                            matching = np.sum((roi >= selected_min_px) & (roi <= selected_max_px))
-                            coverage = (float(matching) / float(roi.size)) * 100.0
-                    except Exception:
-                        coverage = 0.0
-
-                    min_thresh = float(getattr(self, '_coverage_range_min', 0.0))
-                    max_thresh = float(getattr(self, '_coverage_range_max', 0.0))
-                    state = classify_greyscale_coverage_state(coverage, min_thresh, max_thresh)
-                    if state == 'missing':
-                        # Treat missing as IGNORE (blue)
-                        cell_color = ignore_color
-                        ignored_count += 1
-                        box_state = 'ignore'
-                    elif state == 'pass':
-                        cell_color = pass_color
-                        pass_count += 1
-                        box_state = 'pass'
-                    else:
-                        cell_color = ignore_color
-                        ignored_count += 1
-                        box_state = 'ignore'
+                    cell_color = default_color
+                    box_state = 'ignore'
 
                 displayed_box_states[(col_idx, row_idx)] = box_state
                 cv2.rectangle(img, (ax1, ay1), (ax2 - 1, ay2 - 1), cell_color, thickness, cv2.LINE_AA)
-
-                # Show every box's absolute XY in yellow using the top-left cell origin.
-                # Example: X24Y0, X25Y0, X24Y1, etc.
-                x_label = f"X{col_idx}Y{row_idx}"
-                if self._current_insp_location:
-                    insp_pos = self._parse_inspection_pos(self._current_insp_location)
-                    if insp_pos:
-                        start_col, start_row = insp_pos
-                        x_label = f"X{start_col + col_idx}Y{start_row + row_idx}"
-
-                font = cv2.FONT_HERSHEY_SIMPLEX
-                font_scale = max(0.24, min(0.42, (ay2 - ay1) / 120.0))
-                text_thick = 1
-                (text_w, text_h), _ = cv2.getTextSize(x_label, font, font_scale, text_thick)
-                text_x = max(ax1 + 2, min(ax2 - text_w - 2, ax1 + 2))
-                text_y = max(ay1 + text_h + 2, min(ay2 - 2, ay1 + text_h + 2))
-                cv2.rectangle(
-                    img,
-                    (text_x - 2, max(0, text_y - text_h - 2)),
-                    (text_x + text_w + 2, min(img.shape[0] - 1, text_y + 2)),
-                    (0, 0, 0),
-                    -1,
-                )
-                cv2.putText(img, x_label, (text_x, text_y), font, font_scale, (0, 255, 255), text_thick, cv2.LINE_AA)
 
                 if selected_cell == (col_idx, row_idx):
                     cv2.rectangle(
@@ -11234,50 +8523,8 @@ class MainWindow(QtWidgets.QWidget):
                         cv2.LINE_AA,
                     )
                 
-                # Draw per-box greyscale stats when enabled.
-                show_stats = getattr(self, '_show_die_count_cell_stats', False) or draw_stats
-                if show_stats:
-                    try:
-                        roi = measure_gray[ay1:ay2, ax1:ax2]
-                        if roi.size > 0:
-                            p5, p95 = np.percentile(roi, [5, 95])
-                            pct_a = (1.0 - (float(p5) / 255.0)) * 100.0
-                            pct_b = (1.0 - (float(p95) / 255.0)) * 100.0
-                            rng_min = int(round(min(pct_a, pct_b)))
-                            rng_max = int(round(max(pct_a, pct_b)))
+                # Keep the live display focused on box state colors only; no per-box XY or stat text overlays.
 
-                            if coverage is None:
-                                matching = np.sum((roi >= selected_min_px) & (roi <= selected_max_px))
-                                coverage = (float(matching) / float(roi.size)) * 100.0
-
-                            blue_text = f"{{{rng_min}-{rng_max}}}"
-                            red_text = f" {float(coverage):.1f}%"
-
-                            cell_h = max(1, ay2 - ay1)
-                            font = cv2.FONT_HERSHEY_SIMPLEX
-                            font_scale = max(0.24, min(0.38, cell_h / 140.0))
-                            text_thick = 1
-
-                            (bw, bh), _ = cv2.getTextSize(blue_text, font, font_scale, text_thick)
-                            (rw, rh), _ = cv2.getTextSize(red_text, font, font_scale, text_thick)
-                            tw = bw + rw + 6
-                            th = max(bh, rh)
-
-                            tx = ax1 + 4
-                            ty = ay1 + th + 6
-                            max_tx = ax2 - tw - 3
-                            if tx > max_tx:
-                                tx = max(ax1 + 1, max_tx)
-                            if ty > ay2 - 3:
-                                ty = max(ay1 + th + 1, ay2 - 3)
-
-                            cv2.putText(img, blue_text, (tx, ty), font, font_scale, (255, 0, 0), text_thick, cv2.LINE_AA)
-                            cv2.putText(img, red_text, (tx + bw + 4, ty), font, font_scale, (255, 0, 0), text_thick, cv2.LINE_AA)
-                    except Exception:
-                        logging.debug("Failed to draw die-count cell greyscale stats", exc_info=True)
-
-            self._last_displayed_box_states = dict(displayed_box_states)
-            self._populate_generated_cmap_box_values(boxes, cols, greyscale_results, measure_gray, selected_min_px, selected_max_px)
             logging.debug(
                 f"IDC grid: Drew {drawn_boxes} boxes (pass={pass_count}, fail={fail_count}, ignored={ignored_count})"
             )
@@ -11287,13 +8534,6 @@ class MainWindow(QtWidgets.QWidget):
             displayed_cmap_coords = set()
             if self._current_insp_location and displayed_box_coords:
                 try:
-                    if not self._should_use_generated_cmap_for_live_overlay():
-                        logging.debug('Skipping CMAP-linked box-state sync for live Die Count overlay')
-                        self._displayed_boxes_for_cmap = set()
-                        self._displayed_box_states_for_cmap.clear()
-                        self._accumulated_insp_marks.clear()
-                        return
-
                     insp_pos = self._parse_inspection_pos(self._current_insp_location)
                     if insp_pos:
                         start_col, start_row = insp_pos
@@ -11303,7 +8543,7 @@ class MainWindow(QtWidgets.QWidget):
                             cmap_row = start_row + grid_row
                             displayed_cmap_coords.add((cmap_col, cmap_row))
                         
-                        logging.info(f"ðŸ“ Displayed boxes in CMAP coords: {displayed_cmap_coords}")
+                        logging.info(f"📍 Displayed boxes in CMAP coords: {displayed_cmap_coords}")
                         # Store for CMAP visualization (only these boxes get 'T')
                         self._displayed_boxes_for_cmap = displayed_cmap_coords
                         new_displayed_box_states = {
@@ -11313,7 +8553,7 @@ class MainWindow(QtWidgets.QWidget):
                         }
                         self._displayed_box_states_for_cmap.update(new_displayed_box_states)
                         logging.info(
-                            f"ðŸ“Š Updated IDC result states for CMAP visualization: {len(new_displayed_box_states)} new, total {len(self._displayed_box_states_for_cmap)}"
+                            f"📊 Updated IDC result states for CMAP visualization: {len(new_displayed_box_states)} new, total {len(self._displayed_box_states_for_cmap)}"
                         )
                         try:
                             source_cmap = getattr(self, '_idc_cmap_source_path', None)
@@ -11336,14 +8576,14 @@ class MainWindow(QtWidgets.QWidget):
                             if self._is_cmap_cell_live(col, row):
                                 live_coords.add((col, row))
                             else:
-                                logging.debug(f"ðŸš« Filtered out mark at ({col},{row}) - grey dead zone")
+                                logging.debug(f"🚫 Filtered out mark at ({col},{row}) - grey dead zone")
                         
                         if len(live_coords) < len(displayed_cmap_coords):
-                            logging.info(f"ðŸ” Filtered: {len(displayed_cmap_coords)} boxes â†’ {len(live_coords)} live cells")
+                            logging.info(f"🔍 Filtered: {len(displayed_cmap_coords)} boxes → {len(live_coords)} live cells")
                         
                         # Accumulate ONLY live marks to persistent storage
                         self._accumulated_insp_marks.update(live_coords)
-                        logging.info(f"ðŸ’¾ Accumulated {len(self._accumulated_insp_marks)} total LIVE marks")
+                        logging.info(f"💾 Accumulated {len(self._accumulated_insp_marks)} total LIVE marks")
                         
                 except Exception as e:
                     logging.debug(f"Could not convert displayed boxes to CMAP coords: {e}")
@@ -11379,22 +8619,15 @@ class MainWindow(QtWidgets.QWidget):
                             f'IDC cmap awaiting user confirmation (ready={getattr(self, "_idc_cmap_ready_to_generate", False)}, confirmed={getattr(self, "_idc_cmap_confirmed", False)})'
                         )
                         return
-                    logging.info('ðŸŸ¢ IDC cmap user confirmed; starting generation now')
+                    logging.info('🟢 IDC cmap user confirmed; starting generation now')
                     # Avoid regenerating for the same control map repeatedly
                     if getattr(self, '_idc_cmap_generated_for', None) != control_map_name:
-                        # Use configured UNC path for both input and output control map locations
-                        cfg_cm = (self.config or {}).get('control_map', {}) if isinstance((self.config or {}).get('control_map', {}), dict) else {}
-                        ori_root = str(cfg_cm.get('ori_cmap') or r"\\myse01ws2016\Setup_CM").strip()
-                        new_root = str(cfg_cm.get('new_cmap') or r"\\myse01ws2016\Setup_CM").strip()
-                        ori_root = os.path.normpath(os.path.expandvars(os.path.expanduser(ori_root)))
-                        new_root = os.path.normpath(os.path.expandvars(os.path.expanduser(new_root)))
-                        cm = str(control_map_name).strip()
-                        if cm.upper().endswith('_IDC'):
-                            cm_lookup = cm[:-4]
-                        else:
-                            cm_lookup = cm
-                        input_path = os.path.join(ori_root, cm_lookup, 'cmap.xml')
-                        out_dir = os.path.join(new_root, f"{cm_lookup}_IDC")
+                        # Use centralized UNC path for both input and output control map locations
+                        cfg_cm = (self.config or {}).get('control_map', {})
+                        ori_root = r"\\myse01ws2016\Setup_CM"
+                        new_root = r"\\myse01ws2016\IDC_CM"
+                        input_path = os.path.join(ori_root, control_map_name, 'cmap.xml')
+                        out_dir = os.path.join(new_root, f"{control_map_name}_IDC")
                         output_path = os.path.join(out_dir, 'cmap.xml')
                         try:
                             os.makedirs(out_dir, exist_ok=True)
@@ -11402,8 +8635,8 @@ class MainWindow(QtWidgets.QWidget):
                             pass
 
                         try:
-                            gen_w = int(cols)
-                            gen_h = int(rows)
+                            gen_w = max(1, int(cols) - 1)
+                            gen_h = max(1, int(rows) - 1)
                             x_count = None
                             try:
                                 with open(input_path, 'r', encoding='utf-8', errors='ignore') as f:
@@ -11541,7 +8774,9 @@ class MainWindow(QtWidgets.QWidget):
                             self._idc_cmap_generated_path = generated_path
                             self._idc_cmap_confirmed = False
                             message = (
-                                "New cmap.xml created successfully.\n\n"
+                                f"New cmap.xml created successfully.\n\n"
+                                f"From: {input_path}\n"
+                                f"To:   {generated_path}\n\n"
                                 f"WXH: {cols} x {rows}\n\n"
                                 "Press OK to continue."
                             )
@@ -11549,15 +8784,24 @@ class MainWindow(QtWidgets.QWidget):
                             generated_path = None
                             message = (
                                 "Failed to generate new cmap.xml.\n\n"
-                                f"WXH attempted: {cols} Ã— {rows}\n"
+                                f"Input: {input_path}\n"
+                                f"Output: {output_path}\n\n"
+                                f"WXH attempted: {cols} × {rows}\n"
                                 f"Error: {exc}\n\n"
                                 "Proceeding without generated cmap."
                             )
-                            logging.error(f'âŒ IDC cmap generation failed: {exc}')
+                            logging.error(f'❌ IDC cmap generation failed: {exc}')
 
-                        # Success notification is handled by the explicit user action flow.
-                        # Avoid a second popup from the background generation path.
-                        logging.info(f'âœ… IDC cmap generated automatically: {generated_path}')
+                        # Notify operator (non-blocking)
+                        try:
+                            QtCore.QMetaObject.invokeMethod(
+                                self,
+                                'show_idc_cmap_ready_dialog',
+                                QtCore.Qt.QueuedConnection,
+                                QtCore.Q_ARG(str, message)
+                            )
+                        except Exception as e:
+                            logging.debug(f'Failed to show IDC cmap ready dialog: {e}')
             except Exception:
                 logging.exception('Error during automatic IDC cmap generation')
             # Draw PASS/FAIL/IGN overlay only for IDC (Die Count) mode
@@ -11572,13 +8816,10 @@ class MainWindow(QtWidgets.QWidget):
     def _is_cmap_cell_live(self, col: int, row: int) -> bool:
         """Check if a CMAP cell at (col, row) is a live test area (not grey dead zone).
         
-        The live Die Count overlay is intentionally not tied to the generated CMAP file,
-        so this returns True for all cells unless a separate CMAP visualization is explicitly enabled.
+        A cell is LIVE if it's not '.' in the CMAP grid.
+        Returns True for live cells, False for dead zones.
         """
         try:
-            if not self._should_use_generated_cmap_for_live_overlay():
-                return True
-
             # Try to get CMAP grid data from the visualization window if open
             if hasattr(self, '_cmap_viz_window') and self._cmap_viz_window and hasattr(self._cmap_viz_window, 'canvas'):
                 canvas = self._cmap_viz_window.canvas
@@ -11697,58 +8938,51 @@ class MainWindow(QtWidgets.QWidget):
             logging.exception(f"Failed to show IDC cmap rows: {e}")
 
     def _draw_die_count_totals_overlay(self, img, pass_count: int, fail_count: int, ignored_count: int = 0, pos_str: str = "", origin=(12, 50)):
-        """Hide the PASS/FAIL/IGN overlay from snapped images.
-
-        The underlying Die Count pass/fail logic remains unchanged; this only removes
-        the visible text overlay from the displayed snapshot.
-        """
-        return
-
-    def _count_t_locations_in_cmap(self, cmap_path: str = None) -> int:
-        """Count T locations in a CMAP XML file, treating '0' as T for die-count logic."""
-        if not cmap_path or not os.path.exists(cmap_path):
-            return 0
+        """Draw top-left ignored/pass/fail totals and inspection POS for Die Count grid evaluation."""
         try:
-            import xml.etree.ElementTree as ET
-            tree = ET.parse(cmap_path)
-            root = tree.getroot()
-            total = 0
-            for row_elem in root.findall('.//data/row'):
-                row_text = row_elem.text or ''
-                normalized = ''.join('T' if char == '0' else char for char in row_text)
-                total += sum(1 for ch in normalized if str(ch).upper() == 'T')
-            return total
-        except Exception:
-            logging.exception(f"Failed to count T locations from CMAP: {cmap_path}")
-            return 0
+            if img is None:
+                return
 
-    def _update_idc_die_count_label(self, cols=None, rows=None, t_count=None):
-        visible = getattr(self, '_current_inspection_mode', None) == 'Die Count'
-        if t_count is None:
-            t_count = getattr(self, '_last_idc_t_count', 0)
+            summary = f"PASS:{int(pass_count)} FAIL:{int(fail_count)} IGN:{int(ignored_count)}"
+            lines = [summary]
+
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            font_scale = 0.45
+            thickness = 1
+
+            text_sizes = [cv2.getTextSize(line, font, font_scale, thickness)[0] for line in lines]
+            max_w = max(w for w, _ in text_sizes)
+            line_h = max(h for _, h in text_sizes)
+            total_h = line_h * len(lines)
+
+            x0, y0 = origin
+            pad_x, pad_y = 6, 4
+            rect_x1 = max(0, x0 - 4)
+            rect_y1 = max(0, y0 - total_h - pad_y)
+            rect_x2 = rect_x1 + max_w + (pad_x * 2)
+            rect_y2 = rect_y1 + total_h + (pad_y * 2)
+
+            overlay = img.copy()
+            cv2.rectangle(overlay, (rect_x1, rect_y1), (rect_x2, rect_y2), (0, 0, 0), -1)
+            cv2.addWeighted(overlay, 0.35, img, 0.65, 0, img)
+
+            text_color = (0, 0, 255) if fail_count else (255, 255, 255)
+            for i, line in enumerate(lines):
+                line_y = rect_y1 + pad_y + ((i + 1) * line_h)
+                cv2.putText(img, line, (rect_x1 + pad_x, line_y), font, font_scale, text_color, thickness, cv2.LINE_AA)
+        except Exception:
+            logging.debug("Failed to draw die count totals overlay", exc_info=True)
+
+    def _update_idc_die_count_label(self, cols=None, rows=None):
+        if not hasattr(self, 'idc_die_count_lbl'):
+            return
 
         if cols is None or rows is None or cols <= 0 or rows <= 0:
-            wxh_text = "WXH: -"
+            self.idc_die_count_lbl.setText("WXH: -")
         else:
-            wxh_text = f"WXH: {cols} x {rows}"
+            self.idc_die_count_lbl.setText(f"WXH: {cols} × {rows}")
 
-        if t_count is None:
-            t_count = 0
-        self._last_idc_t_count = int(t_count)
-        status_text = wxh_text if wxh_text != "WXH: -" else ""
-
-        if hasattr(self, 'idc_die_count_lbl'):
-            self.idc_die_count_lbl.setText(status_text)
-            self.idc_die_count_lbl.setVisible(bool(status_text) and visible)
-        if hasattr(self, 'idc_die_count_status_lbl'):
-            self.idc_die_count_status_lbl.setText(status_text)
-            self.idc_die_count_status_lbl.setVisible(bool(status_text) and visible)
-
-        if visible and hasattr(self, 'status_bar'):
-            try:
-                self.status_bar.setToolTip(f"CMAP T locations: {self._last_idc_t_count}")
-            except Exception:
-                pass
+        self.idc_die_count_lbl.setVisible(getattr(self, '_current_inspection_mode', None) == 'Die Count')
 
     def _prepare_inspection_save_image(self, frame, overlay=None):
         if overlay is not None:
@@ -11762,8 +8996,8 @@ class MainWindow(QtWidgets.QWidget):
         if self._saved_ref_box1 is not None:
             # Grid is only drawn in Die Count mode
             if getattr(self, '_current_inspection_mode', None) == "Die Count":
-                self._draw_die_count_grid(save_img, pos_str=pos_str, draw_stats=True)
-            # âœ… Pass ETX state info to draw ref box with error color and state text if needed
+                self._draw_die_count_grid(save_img, pos_str=pos_str)
+            # ✅ Pass ETX state info to draw ref box with error color and state text if needed
             # Include last computed grayscale coverage when available so the UI can show it
             self._draw_ref1_box(save_img, self._saved_ref_box1, 
                                etx_code=self._current_etx_code,
@@ -11842,7 +9076,7 @@ class MainWindow(QtWidgets.QWidget):
         except Exception:
             logging.debug('Failed to refresh IDC blue overlay', exc_info=True)
 
-    def _draw_die_count_grid(self, img, pos_str: str = "", draw_stats: bool = False):
+    def _draw_die_count_grid(self, img, pos_str: str = ""):
         if img is None or self._saved_ref_box1 is None:
             return
 
@@ -11853,7 +9087,7 @@ class MainWindow(QtWidgets.QWidget):
             box_height = r1y2 - r1y1
             fake_ref2 = (r1x2 + box_width, r1y1, r1x2 + 2 * box_width, r1y2)
             fake_ref3 = (r1x1, r1y2 + box_height, r1x2, r1y2 + 2 * box_height)
-            self._draw_idc_grid(img, self._saved_ref_box1, fake_ref2, fake_ref3, draw_stats=draw_stats)
+            self._draw_idc_grid(img, self._saved_ref_box1, fake_ref2, fake_ref3)
             return
 
         if self._saved_ref_box3 is None:
@@ -11862,10 +9096,10 @@ class MainWindow(QtWidgets.QWidget):
             box_width = r1x2 - r1x1
             box_height = r1y2 - r1y1
             fake_ref3 = (r1x1, r1y2 + box_height, r1x2, r1y2 + 2 * box_height)
-            self._draw_idc_grid(img, self._saved_ref_box1, self._saved_ref_box2, fake_ref3, draw_stats=draw_stats)
+            self._draw_idc_grid(img, self._saved_ref_box1, self._saved_ref_box2, fake_ref3)
             return
 
-        self._draw_idc_grid(img, self._saved_ref_box1, self._saved_ref_box2, self._saved_ref_box3, draw_stats=draw_stats)
+        self._draw_idc_grid(img, self._saved_ref_box1, self._saved_ref_box2, self._saved_ref_box3)
 
     def _draw_ref1_box(self, img, ref1_box, etx_code=None, violation_type=None, accuracy=None, size=None, coverage=None):
         if img is None or ref1_box is None:
@@ -11899,7 +9133,7 @@ class MainWindow(QtWidgets.QWidget):
         # override to red and draw the violation name at the top-left of Ref1.
         viol_set = {"small", "shape", "intersect", "missing"}
         if violation_type in viol_set:
-            color = (255, 0, 0)  # Blue in BGR (highlight violations as blue)
+            color = (0, 0, 255)  # Red in BGR
 
             # Build a compact top label that only contains the requested items
             # Format: small {size}, shape {accuracy%}, offset {accuracy%}, missing {grayscale%}
@@ -12044,7 +9278,7 @@ class MainWindow(QtWidgets.QWidget):
             self._current_detected_max_pct = None
             # Clear last computed grayscale coverage
             self._current_gray_coverage = None
-            logging.debug("âœ… ETX state reset to None")
+            logging.debug("✅ ETX state reset to None")
         except Exception as e:
             logging.exception(f"Error resetting ETX state: {e}")
 
@@ -12088,52 +9322,6 @@ class MainWindow(QtWidgets.QWidget):
         # Video hint overlay disabled
         return
 
-    def _begin_roi_selection(self):
-        """Prompt the user to draw a blue ROI before reference-box drawing is enabled."""
-        try:
-            self._roi_box = None
-            self._roi_draw_mode = True
-            self._ref_dialog_shown = False
-            self.ref_draw_mode = False
-            self.rubberband.hide()
-            self._rb_active = False
-            self.video_lbl.setCursor(Qt.CrossCursor)
-            if self._last_display_frame is not None:
-                self._show_frame(self._last_display_frame)
-            QtWidgets.QToolTip.showText(
-                self.mapToGlobal(QtCore.QPoint(40, 60)),
-                "Draw the blue ROI on the live video. Reference boxes will be accepted only inside it."
-            )
-        except Exception:
-            logging.exception("Failed to begin ROI selection")
-
-    def _finish_roi_selection(self, roi_box):
-        """Accept the blue ROI and allow ref drawing only inside it."""
-        try:
-            self._roi_box = tuple(map(int, roi_box))
-            self._roi_draw_mode = False
-            self._ref_dialog_shown = True
-            self.ref_draw_mode = False
-            self.video_lbl.setCursor(Qt.ArrowCursor)
-            if self._last_display_frame is not None:
-                self._show_frame(self._last_display_frame)
-            QtWidgets.QToolTip.showText(
-                self.mapToGlobal(QtCore.QPoint(40, 60)),
-                "ROI saved. Now draw reference boxes only inside the blue region."
-            )
-        except Exception:
-            logging.exception("Failed to finish ROI selection")
-
-    def _is_box_in_roi(self, box):
-        if box is None:
-            return True
-        roi = getattr(self, '_roi_box', None)
-        if roi is None:
-            return True
-        x1, y1, x2, y2 = map(float, box)
-        rx1, ry1, rx2, ry2 = map(float, roi)
-        return x1 >= rx1 and y1 >= ry1 and x2 <= rx2 and y2 <= ry2
-
     def _save_bad_inking_pair(self, raw_img, annotated_img):
         """DEPRECATED: Use save_inspection_image() with active_die folder instead."""
         # This method is kept for backward compatibility but should not be called
@@ -12173,7 +9361,7 @@ class MainWindow(QtWidgets.QWidget):
                 if window_now and getattr(self, '_last_violation_frame', None) is not None:
                     # Only use cache if it is recent (2 seconds window)
                     if (time.time() - getattr(self, '_last_violation_ts', 0.0)) <= 2.0:
-                        logging.debug("âœ… Using cached violation frame for inspection command")
+                        logging.debug("✅ Using cached violation frame for inspection command")
                         return {
                             'detections': getattr(self, '_last_frame_detections', []) or [],
                             'violations': getattr(self, '_last_detection_violations', {}) or {},
@@ -12186,7 +9374,7 @@ class MainWindow(QtWidgets.QWidget):
             # Get current frame from camera
             frame = self.camera.get_frame()
             if frame is None:
-                logging.warning("âš ï¸ Cannot capture frame: camera not available")
+                logging.warning("⚠️ Cannot capture frame: camera not available")
                 return {'detections': [], 'violations': {}, 'frame': None, 'missing': False, 'gray_coverage': None}
 
             current_mode = getattr(self, '_current_inspection_mode', 'IDI')
@@ -12194,7 +9382,7 @@ class MainWindow(QtWidgets.QWidget):
             # Die Count mode is allowed to inspect using only the greyscale/grid
             # workflow, so a missing detector is not an error there.
             if self.detector is None and current_mode != "Die Count":
-                logging.warning("âš ï¸ Cannot test frame: detector not loaded")
+                logging.warning("⚠️ Cannot test frame: detector not loaded")
                 return {'detections': [], 'violations': {}, 'frame': frame, 'missing': False, 'gray_coverage': None}
 
             # Run detection on this frame when a detector exists; otherwise keep
@@ -12254,7 +9442,7 @@ class MainWindow(QtWidgets.QWidget):
             self._last_detection_violations = violations
             self._last_frame_detections = filtered_detections
             
-            # âœ… NEW: Check for greyscale/missing ink detection (IDI mode only)
+            # ✅ NEW: Check for greyscale/missing ink detection (IDI mode only)
             gray_coverage = None
             greyscale_missing = False
             if (current_mode == "IDI" and 
@@ -12268,31 +9456,19 @@ class MainWindow(QtWidgets.QWidget):
                     coverage_fail_min = float(self._coverage_range_min) if hasattr(self, '_coverage_range_min') else float(GREYSCALE_COVERAGE_FAIL_MIN_DEFAULT)
                     coverage_fail_max = float(self._coverage_range_max) if hasattr(self, '_coverage_range_max') else float(GREYSCALE_COVERAGE_FAIL_MAX_DEFAULT)
                     
-                    # IDI mode: evaluate coverage against the full fail range (min..max)
-                    # detect_greyscale_missing returns the measured coverage; use
-                    # classify_greyscale_coverage_state to decide missing/pass/ignore
-                    try:
-                        _, gray_coverage = detect_greyscale_missing(
-                            frame_gray,
-                            ref1_box,
-                            intensity_min=intensity_min,
-                            intensity_max=intensity_max,
-                            coverage_threshold=coverage_fail_min,
-                        )
-                        # Import classifier from detection module (robust if moved)
-                        state = classify_greyscale_coverage_state(
-                            gray_coverage,
-                            coverage_fail_min,
-                            coverage_fail_max,
-                        )
-                        greyscale_missing = (state == 'missing')
-                        self._current_gray_coverage = gray_coverage
-                    except Exception as e:
-                        logging.debug(f"Error detecting greyscale missing (IDI): {e}")
+                    # IDI mode: use minimum of fail range as "less than" threshold for backward compat
+                    greyscale_missing, gray_coverage = detect_greyscale_missing(
+                        frame_gray,
+                        ref1_box,
+                        intensity_min=intensity_min,
+                        intensity_max=intensity_max,
+                        coverage_threshold=coverage_fail_min
+                    )
+                    self._current_gray_coverage = gray_coverage
                 except Exception as e:
                     logging.debug(f"Error detecting greyscale missing: {e}")
             
-            # âœ… NEW: Check for greyscale/missing ink detection in Die Count mode (per grid cell)
+            # ✅ NEW: Check for greyscale/missing ink detection in Die Count mode (per grid cell)
             die_count_greyscale_results = {}
             if (current_mode == "Die Count" and 
                 hasattr(self, 'detect_missing_check') and 
@@ -12328,7 +9504,7 @@ class MainWindow(QtWidgets.QWidget):
                 except Exception as e:
                     logging.debug(f"Error detecting greyscale missing in grid cells: {e}")
             
-            # âœ… Determine ETX code and annotate frame if violations detected
+            # ✅ Determine ETX code and annotate frame if violations detected
             # Start from detector output so ink/shape boxes are always visible.
             annotated_frame = drawn.copy() if drawn is not None else frame.copy()
 
@@ -12441,10 +9617,10 @@ class MainWindow(QtWidgets.QWidget):
                                        accuracy=accuracy,
                                        size=size_val)
                 
-                logging.debug(f"âœ… Frame annotated with ETX={etx_code} ({violation_type})")
+                logging.debug(f"✅ Frame annotated with ETX={etx_code} ({violation_type})")
             
             logging.debug(
-                f"âœ… Frame tested on-demand: {len(filtered_detections)} detections, "
+                f"✅ Frame tested on-demand: {len(filtered_detections)} detections, "
                 f"violations={bool(any(violations.values()))}, missing={missing_flag}, "
                 f"gray_coverage={gray_coverage}"
             )
@@ -12461,7 +9637,7 @@ class MainWindow(QtWidgets.QWidget):
             }
             
         except Exception as e:
-            logging.exception(f"âŒ Error capturing/testing frame: {e}")
+            logging.exception(f"❌ Error capturing/testing frame: {e}")
             return {'detections': [], 'violations': {}, 'frame': None, 'missing': False, 'gray_coverage': None}
     
     def _check_ink_inside_ref1(self, detections) -> bool:
@@ -12533,9 +9709,9 @@ class MainWindow(QtWidgets.QWidget):
 
         # Single summary log line that determines ETX/RESULT (DEBUG level to avoid noisy INFO logs)
         if decision:
-            logging.debug(f"âœ… {reason}")
+            logging.debug(f"✅ {reason}")
         else:
-            logging.debug(f"âŒ {reason}")
+            logging.debug(f"❌ {reason}")
 
         return decision
     
@@ -12553,9 +9729,9 @@ class MainWindow(QtWidgets.QWidget):
                 daemon=True,
             )
             self._image_save_worker_thread.start()
-            logging.info("ðŸ§µ Async inspection image save worker started")
+            logging.info("🧵 Async inspection image save worker started")
         except Exception as e:
-            logging.warning(f"âš ï¸ Failed to start async image save worker: {e}")
+            logging.warning(f"⚠️ Failed to start async image save worker: {e}")
 
     def _async_image_save_worker(self):
         """Background worker that writes queued images to disk."""
@@ -12578,13 +9754,13 @@ class MainWindow(QtWidgets.QWidget):
                 if ok:
                     filename = os.path.basename(full_path)
                     if is_die_count_mode:
-                        logging.debug(f"âœ… Saved {command_type} image to wafer folder: {filename}")
+                        logging.debug(f"✅ Saved {command_type} image to wafer folder: {filename}")
                     else:
-                        logging.debug(f"âœ… Saved {command_type} image in {subfolder_name}: {filename}")
+                        logging.debug(f"✅ Saved {command_type} image in {subfolder_name}: {filename}")
                 else:
-                    logging.warning(f"âš ï¸ Failed to save inspection image (async): {full_path}")
+                    logging.warning(f"⚠️ Failed to save inspection image (async): {full_path}")
             except Exception as e:
-                logging.warning(f"âš ï¸ Async inspection image save failed for {full_path}: {e}")
+                logging.warning(f"⚠️ Async inspection image save failed for {full_path}: {e}")
             finally:
                 self._image_save_queue.task_done()
 
@@ -12595,9 +9771,9 @@ class MainWindow(QtWidgets.QWidget):
             self._image_save_queue.put_nowait((frame_copy, full_path, command_type, subfolder_name, is_die_count_mode))
             return True
         except queue.Full:
-            logging.warning("âš ï¸ Async save queue is full; falling back to synchronous image save")
+            logging.warning("⚠️ Async save queue is full; falling back to synchronous image save")
         except Exception as e:
-            logging.warning(f"âš ï¸ Could not queue async image save ({full_path}): {e}")
+            logging.warning(f"⚠️ Could not queue async image save ({full_path}): {e}")
 
         # Fallback path preserves image persistence in overload/error scenarios.
         try:
@@ -12623,18 +9799,18 @@ class MainWindow(QtWidgets.QWidget):
         """
         try:
             if frame is None:
-                logging.warning(f"âš ï¸ Cannot save inspection image: frame is None")
+                logging.warning(f"⚠️ Cannot save inspection image: frame is None")
                 return False, "", ""
             
             # Get wafer folder from session info
             wafer_folder = self.session_info.get("wafer_folder") if self.session_info else None
             if async_save:
                 if not wafer_folder:
-                    logging.warning("âš ï¸ Cannot queue inspection image save: wafer_folder is missing")
+                    logging.warning("⚠️ Cannot queue inspection image save: wafer_folder is missing")
                     return False, "", ""
             else:
                 if not wafer_folder or not os.path.isdir(wafer_folder):
-                    logging.warning("âš ï¸ Cannot save inspection image: wafer_folder not available or invalid")
+                    logging.warning("⚠️ Cannot save inspection image: wafer_folder not available or invalid")
                     return False, "", ""
             
             # Decide save folder based on inspection mode:
@@ -12650,20 +9826,17 @@ class MainWindow(QtWidgets.QWidget):
             if not async_save:
                 os.makedirs(target_dir, exist_ok=True)
             
-            # Use POS-based filename when available, for example X8Y0.png.
-            pos_clean = str(pos_str or '').strip().upper()
-            if pos_clean:
-                filename = f"{pos_clean}.png"
+            # Build filename: POS.png (e.g., X2Y4.png)
+            if pos_str:
+                # Required naming: location only (e.g. X15Y0.png)
+                filename = f"{pos_str}.png"
             else:
-                timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-                filename = f"inspection_{timestamp}.png"
+                # Fallback if POS is unavailable
+                timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                filename = f"image_{timestamp}.png"
 
             full_path = os.path.join(target_dir, filename)
-
-            # Write the live box-result sidecar before the actual save so it tracks
-            # the visible state immediately, not after the file is already on disk.
-            self._write_live_location_count_file(full_path, frame=frame)
-
+            
             # Save image (optionally async for FPS-sensitive command flow)
             if async_save:
                 success = self._queue_async_image_write(frame, full_path, command_type, subfolder_name, is_die_count_mode)
@@ -12671,9 +9844,9 @@ class MainWindow(QtWidgets.QWidget):
                 success = cv2.imwrite(full_path, frame)
             if success:
                 if is_die_count_mode:
-                    logging.debug(f"âœ… Saved {command_type} image to wafer folder: {filename}")
+                    logging.debug(f"✅ Saved {command_type} image to wafer folder: {filename}")
                 else:
-                    logging.debug(f"âœ… Saved {command_type} image in {subfolder_name}: {filename}")
+                    logging.debug(f"✅ Saved {command_type} image in {subfolder_name}: {filename}")
 
                 # Log image capture details to wafer.log with reason
                 log_msg = f"[{command_type}] Image captured: {filename} (POS={pos_str}, {reason})"
@@ -12681,11 +9854,11 @@ class MainWindow(QtWidgets.QWidget):
 
                 return True, filename, full_path
             else:
-                logging.warning(f"âš ï¸ Failed to save inspection image: {full_path}")
+                logging.warning(f"⚠️ Failed to save inspection image: {full_path}")
                 return False, "", ""
         
         except Exception as e:
-            logging.exception(f"âŒ Error saving inspection image: {e}")
+            logging.exception(f"❌ Error saving inspection image: {e}")
             return False, "", ""
     
     def _on_worker_result(self, drawn, detections, ref_box_from_model, raw_frame):
@@ -12704,12 +9877,12 @@ class MainWindow(QtWidgets.QWidget):
                     if "Testing" in current_text or "No Detections" in current_text:
                         device_type = 'GPU' if 'GPU' in current_text else 'CPU'
                         self.model_status_lbl.setText(
-                            f"Model: Loaded âœ… ({device_type})"
+                            f"Model: Loaded ✅ ({device_type})"
                         )
 
             
             ref1_for_visual = self._saved_ref_box1 or ref_box_from_model
-            self.ref_lbl.setText("Reference: Set" if ref1_for_visual else "Reference: Not set")
+            self.ref_lbl.setText("Ref: ✅ Set" if ref1_for_visual else "Ref: Not set")
 
             img_shape = drawn.shape[:2] if drawn is not None else None
             self._proj_pairs_cache = []
@@ -12850,11 +10023,11 @@ class MainWindow(QtWidgets.QWidget):
                                     if ncls in ('ink_dot', 'inkdot'):
                                         if inside:
                                             self._last_inside_ink_ts = now_ts
-                                            logging.info(f"[_on_worker_result] ðŸ“Œ Recorded _last_inside_ink_ts={self._last_inside_ink_ts} (inside={inside})")
+                                            logging.info(f"[_on_worker_result] 📌 Recorded _last_inside_ink_ts={self._last_inside_ink_ts} (inside={inside})")
                                     elif ncls == 'shape':
                                         if inside or intersecting:
                                             self._last_inside_shape_ts = now_ts
-                                            logging.info(f"[_on_worker_result] ðŸ“Œ Recorded _last_inside_shape_ts={self._last_inside_shape_ts} (inside={inside}, intersect={intersecting})")
+                                            logging.info(f"[_on_worker_result] 📌 Recorded _last_inside_shape_ts={self._last_inside_shape_ts} (inside={inside}, intersect={intersecting})")
                                     # For backward compatibility, maintain legacy timestamp for any qualifying detection
                                     if inside or intersecting:
                                         self._last_inside_pass_ts = now_ts
@@ -12865,11 +10038,11 @@ class MainWindow(QtWidgets.QWidget):
                             logging.exception(f"[DRAW_DETECTIONS] Det {idx}: Exception: {e}")
                             continue
                     
-                    logging.info(f"[DRAW_DETECTIONS] âœ… Completed drawing all detections")
+                    logging.info(f"[DRAW_DETECTIONS] ✅ Completed drawing all detections")
                 except Exception as e:
                     logging.exception(f"[DRAW_DETECTIONS] Exception in detection loop: {e}")
             else:
-                logging.info(f"[DRAW_DETECTIONS] âš ï¸  No filtered_detections to draw")
+                logging.info(f"[DRAW_DETECTIONS] ⚠️  No filtered_detections to draw")
 
             # Now overlay RED violation boxes on top
             drawn_final = apply_red_override(
@@ -13038,7 +10211,7 @@ class MainWindow(QtWidgets.QWidget):
                 self._show_frame(drawn_final)
                 return
             
-            logging.warning(f"ðŸš¨ Bad inking detected ({defect_type}) ETX={etx_code}")
+            logging.warning(f"🚨 Bad inking detected ({defect_type}) ETX={etx_code}")
 
             self._violation_frame = drawn_final.copy()
 
@@ -13047,11 +10220,11 @@ class MainWindow(QtWidgets.QWidget):
             # addition and popup display must only occur when an inspection
             # command (`INSP_TEST` / `INSP_SKIP`) has returned FAIL and the
             # inspection handler (`_handle_inspection_failure`) is invoked.
-            logging.info("â„¹ï¸ Violation detected â€” deferring popup/save to inspection handlers when applicable")
+            logging.info("ℹ️ Violation detected — deferring popup/save to inspection handlers when applicable")
 
             # NOTE: previous behavior for "collect only on violation" removed.
 
-            # âœ… Model stays loaded until END_LOT command - do NOT unload on violation
+            # ✅ Model stays loaded until END_LOT command - do NOT unload on violation
             self.detect_paused = True
             self.detect_frame_snapped = True
 
@@ -13079,9 +10252,9 @@ class MainWindow(QtWidgets.QWidget):
                 # (_handle_inspection_failure) will display popup and save
                 # images when the command processing determines a FAIL result.
                 if getattr(self, '_inspection_in_progress', False):
-                    logging.info("â„¹ï¸ Inspection in progress â€” inspection handler will manage popup/save if result=F")
+                    logging.info("ℹ️ Inspection in progress — inspection handler will manage popup/save if result=F")
                 else:
-                    logging.info("â„¹ï¸ Normal violation â€” popup/save suppressed (no inspection command)")
+                    logging.info("ℹ️ Normal violation — popup/save suppressed (no inspection command)")
             except Exception:
                 logging.exception("Failed to log violation handling decision")
 
@@ -13090,7 +10263,7 @@ class MainWindow(QtWidgets.QWidget):
 
     def _resume_detection(self):
         try:
-            logging.info("ðŸ”„ Resuming detection (load model if not already loaded)")
+            logging.info("🔄 Resuming detection (load model if not already loaded)")
 
             # Load model only if it isn't already loaded. Violations should not
             # unload the model; END_LOT handling is responsible for unloading.
@@ -13113,7 +10286,7 @@ class MainWindow(QtWidgets.QWidget):
             self.continue_btn.setEnabled(False)
             self._update_warning_visibility()
 
-            logging.info("âœ… Detection resumed")
+            logging.info("✅ Detection resumed")
 
         except Exception as e:
             logging.exception("Resume detection failed: %s", e)
@@ -13129,30 +10302,12 @@ class MainWindow(QtWidgets.QWidget):
                 self._frame_none_first_time = time.time()
             self._frame_none_count += 1
             if self._frame_none_count % 300 == 1:  # Log every 5 seconds (assuming 60 fps)
-                logging.warning(f"âš ï¸ [Frame Update] get_frame() returned None {self._frame_none_count} times (first seen {time.time() - self._frame_none_first_time:.1f}s ago)")
+                logging.warning(f"⚠️ [Frame Update] get_frame() returned None {self._frame_none_count} times (first seen {time.time() - self._frame_none_first_time:.1f}s ago)")
             return
 
         if hasattr(self, '_frame_none_count') and self._frame_none_count > 0:
-            logging.info(f"âœ… [Frame Update] Frame stream recovered after {self._frame_none_count} None returns")
+            logging.info(f"✅ [Frame Update] Frame stream recovered after {self._frame_none_count} None returns")
             self._frame_none_count = 0
-
-        if not isinstance(frame, np.ndarray):
-            logging.warning("âš ï¸ [Frame Update] frame is not a numpy array; skipping this frame")
-            return
-
-        if frame.size == 0 or frame.ndim not in (2, 3):
-            logging.warning(f"âš ï¸ [Frame Update] invalid frame shape {getattr(frame, 'shape', None)}; skipping")
-            return
-
-        if frame.size > 8_000_000:
-            scale = math.sqrt(8_000_000.0 / float(frame.size))
-            new_w = max(1, int(round(frame.shape[1] * scale)))
-            new_h = max(1, int(round(frame.shape[0] * scale)))
-            logging.warning(
-                "âš ï¸ [Frame Update] frame too large (%dx%d, %d pixels); resizing to %dx%d before blur/QImage conversion",
-                frame.shape[1], frame.shape[0], frame.size, new_w, new_h,
-            )
-            frame = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
         self.frame_id += 1
         current_frame_id = self.frame_id
@@ -13175,7 +10330,6 @@ class MainWindow(QtWidgets.QWidget):
             self.last_fps_time = now_ts
 
         variance, blur_pct = utils.calculate_blur_percentage(frame)
-        self._last_sharpness_pct = float(blur_pct)
         self.blur_lbl.setText(f"Blur Score:{variance:.2f} ({blur_pct:.1f}% sharp)")
         
         # Track blur variance for ETX checking in command responses
@@ -13193,9 +10347,9 @@ class MainWindow(QtWidgets.QWidget):
             if allow_grid_now:
                 if is_die_count_mode and self._saved_ref_box1 is not None:
                     self._draw_die_count_grid(light)
-            self._draw_handles_if_needed(light)
-            violation_type = 'missing' if self._ref_box_turn_red else None
-            self._draw_ref1_box(light, self._saved_ref_box1, violation_type=violation_type)
+                self._draw_handles_if_needed(light)
+                violation_type = 'missing' if self._ref_box_turn_red else None
+                self._draw_ref1_box(light, self._saved_ref_box1, violation_type=violation_type)
 
             show_ref_overlays = True
             if is_die_count_mode:
@@ -13210,7 +10364,7 @@ class MainWindow(QtWidgets.QWidget):
                 self._draw_hint(light)
                 self._try_autoload_model()
 
-            self.ref_lbl.setText("Reference: Set" if self._saved_ref_box1 else "Reference: Not set")
+            self.ref_lbl.setText("Ref: ✅ Set" if self._saved_ref_box1 else "Ref: Not set")
             self._show_frame(light)
             return
 
@@ -13235,7 +10389,7 @@ class MainWindow(QtWidgets.QWidget):
         if allow_grid_now:
             if is_die_count_mode and self._saved_ref_box1 is not None:
                 self._draw_die_count_grid(light_frame, draw_stats=True)
-        self._draw_handles_if_needed(light_frame)
+            self._draw_handles_if_needed(light_frame)
 
         # Draw reference boxes AFTER grid so they stay on top and visible
         if self._saved_ref_box1 is not None:
@@ -13252,7 +10406,7 @@ class MainWindow(QtWidgets.QWidget):
                 self._draw_ref_box(light_frame, self._saved_ref_box3, label="")
 
         self.ref_lbl.setText(
-            "Reference: Set" if getattr(self.detector, "ref_locked", False) else "Reference: Not set"
+            "Ref: ✅ Set" if getattr(self.detector, "ref_locked", False) else "Ref: Not set"
         )
 
         self._show_frame(light_frame)
@@ -13301,7 +10455,7 @@ class MainWindow(QtWidgets.QWidget):
                 logging.debug(f"Could not parse WxH, defaulting to 9x5: {e}")
                 w, h = 9, 5
             
-            logging.info(f"ðŸ” Checking CMAP visibility for {insp_location_str}: grid WxH={w}x{h}, base=({start_col},{start_row})")
+            logging.info(f"🔍 Checking CMAP visibility for {insp_location_str}: grid WxH={w}x{h}, base=({start_col},{start_row})")
             
             # Check each blue box position
             for row_offset in range(h):
@@ -13353,7 +10507,7 @@ class MainWindow(QtWidgets.QWidget):
             row = None
             col = None
             
-            # Format 1: "XCOLUMNYRROW" (e.g., "X20Y0" = col=20, row=0 â†’ (0, 20))
+            # Format 1: "XCOLUMNYRROW" (e.g., "X20Y0" = col=20, row=0 → (0, 20))
             if 'X' in pos_clean and 'Y' in pos_clean:
                 try:
                     x_idx = pos_clean.index('X')
@@ -13362,7 +10516,7 @@ class MainWindow(QtWidgets.QWidget):
                     row_str = pos_clean[y_idx+1:]
                     col = int(col_str)
                     row = int(row_str)
-                    logging.debug(f"Parsed XY format: X{col}Y{row} â†’ ({row}, {col})")
+                    logging.debug(f"Parsed XY format: X{col}Y{row} → ({row}, {col})")
                 except (ValueError, IndexError) as e:
                     logging.debug(f"Could not parse XY format: {e}")
             
@@ -13406,14 +10560,14 @@ class MainWindow(QtWidgets.QWidget):
                         if canvas:
                             color = canvas.get_cell_color_category(col, row)
                             if color in ('red', 'grey'):
-                                logging.info(f"ðŸ›‘ Position ({col}, {row}) is {color.upper()} at CMAP - SKIPPING mark as tested (keep RED)")
+                                logging.info(f"🛑 Position ({col}, {row}) is {color.upper()} at CMAP - SKIPPING mark as tested (keep RED)")
                                 return  # Don't mark RED/GREY positions as tested
                 except Exception as e:
                     logging.debug(f"Could not check CMAP color: {e}")
                 
                 # **CACHE THE POSITION**
                 self._tested_positions_cache.add((col, row))
-                logging.info(f"ðŸ’¾ Cached CMAP position ({col}, {row}) - Cache size: {len(self._tested_positions_cache)}")
+                logging.info(f"💾 Cached CMAP position ({col}, {row}) - Cache size: {len(self._tested_positions_cache)}")
                 
                 # Try to get stored CMAP window reference
                 viz_window = getattr(self, '_cmap_viz_window', None)
@@ -13436,13 +10590,13 @@ class MainWindow(QtWidgets.QWidget):
                     if canvas:
                         canvas.mark_position_tested(row, col)  # Function expects (row, col), stores as (col, row)
                         viz_window.repaint()
-                        logging.info(f"âœ… CMAP position marked tested IMMEDIATELY: ({col}, {row}) from input: {pos_str}")
+                        logging.info(f"✅ CMAP position marked tested IMMEDIATELY: ({col}, {row}) from input: {pos_str}")
                     else:
                         logging.debug("Window exists but no canvas")
                 else:
-                    logging.info(f"â³ CMAP window not open YET - position cached and will be applied when window opens: ({col}, {row})")
+                    logging.info(f"⏳ CMAP window not open YET - position cached and will be applied when window opens: ({col}, {row})")
             else:
-                logging.warning(f"âš ï¸ Could not parse CMAP position from: {pos_str}")
+                logging.warning(f"⚠️ Could not parse CMAP position from: {pos_str}")
                 
         except Exception as e:
             logging.error(f"Error marking CMAP position: {e}")
@@ -13523,11 +10677,11 @@ class MainWindow(QtWidgets.QWidget):
                 if orig_char.upper() == 'T' or orig_grid_char.upper() in ('X', 'T'):
                     canvas.insp_t_markers.add((insp_col, insp_row))
                     changed_count += 1
-                    logging.info(f"âœ… Marked {pos_str} as T (was {orig_char.upper()}, orig={orig_grid_char.upper()})")
+                    logging.info(f"✅ Marked {pos_str} as T (was {orig_char.upper()}, orig={orig_grid_char.upper()})")
             
             if changed_count > 0:
                 viz_window.repaint()
-                logging.info(f"ðŸ“ Changed {changed_count} B/P marker(s) to T at INSP location {pos_str}")
+                logging.info(f"📍 Changed {changed_count} B/P marker(s) to T at INSP location {pos_str}")
         
         except Exception as e:
             logging.debug(f"Error changing B/P markers to T: {e}")
@@ -13544,7 +10698,7 @@ class MainWindow(QtWidgets.QWidget):
         
         self._show_frame_call_count += 1
         if self._show_frame_call_count % 300 == 1:  # Log every 5 seconds
-            logging.info(f"ðŸ“º [_show_frame] Display updates: {self._show_frame_call_count}, Last shape: {np_img.shape}")
+            logging.info(f"📺 [_show_frame] Display updates: {self._show_frame_call_count}, Last shape: {np_img.shape}")
 
         def _to_bgr_ndarray(x):
             if isinstance(x, np.ndarray):
@@ -13590,24 +10744,6 @@ class MainWindow(QtWidgets.QWidget):
 
         display_bgr = roi
 
-        if getattr(self, 'video_grayscale_check', None) is not None and self.video_grayscale_check.isChecked():
-            display_bgr = cv2.cvtColor(display_bgr, cv2.COLOR_BGR2GRAY)
-            display_bgr = cv2.cvtColor(display_bgr, cv2.COLOR_GRAY2BGR)
-
-        # Draw the selected ROI as a blue rectangle before any ref box overlays.
-        roi_box = getattr(self, '_roi_box', None)
-        if roi_box is not None:
-            try:
-                rx1, ry1, rx2, ry2 = map(int, roi_box)
-                local_x1 = max(0, rx1 - x1)
-                local_y1 = max(0, ry1 - y1)
-                local_x2 = min(view_w, rx2 - x1)
-                local_y2 = min(view_h, ry2 - y1)
-                if local_x2 > local_x1 and local_y2 > local_y1:
-                    cv2.rectangle(display_bgr, (local_x1, local_y1), (local_x2, local_y2), (255, 0, 0), 2)
-            except Exception:
-                logging.debug("Failed to draw ROI overlay", exc_info=True)
-
         # Overlay Die Count grid / ref box directly on the original color image.
         if self._saved_ref_box1 is not None:
             try:
@@ -13644,19 +10780,6 @@ class MainWindow(QtWidgets.QWidget):
                     )
             except Exception as e:
                 logging.debug(f"[_show_frame] Error drawing colored overlays: {e}")
-
-        if self._alignment_box is not None:
-            try:
-                ax1, ay1, ax2, ay2 = map(int, self._alignment_box)
-                roi_x1, roi_y1 = x1, y1
-                adj_x1 = max(0, ax1 - roi_x1)
-                adj_y1 = max(0, ay1 - roi_y1)
-                adj_x2 = min(view_w, ax2 - roi_x1)
-                adj_y2 = min(view_h, ay2 - roi_y1)
-                if adj_x2 > adj_x1 and adj_y2 > adj_y1:
-                    cv2.rectangle(display_bgr, (adj_x1, adj_y1), (adj_x2 - 1, adj_y2 - 1), (255, 255, 0), 2)
-            except Exception:
-                logging.debug("[_show_frame] Error drawing alignment box overlay", exc_info=True)
 
         # (Removed CMAP/Video small info overlay in IDC mode as requested)
         
@@ -13872,94 +10995,6 @@ class MainWindow(QtWidgets.QWidget):
         x1, y1, x2, y2 = map(int, box)
         return (x1 - margin) <= x <= (x2 + margin) and (y1 - margin) <= y <= (y2 + margin)
 
-    def _build_alignment_sampling_mask(self, box_or_shape, box=None):
-        """Return a border-only mask for an alignment box.
-
-        Accepts either of these call signatures for compatibility:
-        - _build_alignment_sampling_mask(box, image_shape)
-        - _build_alignment_sampling_mask(image_shape, box)
-
-        The background-alignment logic should sample only pixels that lie on the
-        box border or overlap the border area. Pixels fully inside the rectangle
-        are intentionally excluded.
-        """
-        if box is None:
-            if isinstance(box_or_shape, tuple) and len(box_or_shape) == 2:
-                # Old call pattern: (image_shape, box) with missing explicit box arg.
-                # This is not a valid standalone box; treat it as a bad input.
-                return None
-            box = box_or_shape
-            image_shape = self._last_frame_shape
-        else:
-            if isinstance(box_or_shape, (tuple, list, np.ndarray)) and len(box_or_shape) == 2 and isinstance(box, (tuple, list, np.ndarray)) and len(box) == 4:
-                image_shape = tuple(box_or_shape)
-                box = tuple(box)
-            elif isinstance(box_or_shape, (tuple, list, np.ndarray)) and len(box_or_shape) == 4 and isinstance(box, (tuple, list, np.ndarray)) and len(box) == 2:
-                image_shape = tuple(box)
-                box = tuple(box_or_shape)
-            else:
-                image_shape = box
-                box = box_or_shape
-
-        if box is None:
-            return None
-
-        if image_shape is None:
-            image_shape = self._last_frame_shape
-        if image_shape is None:
-            return None
-
-        h, w = map(int, image_shape[:2])
-        box = tuple(map(int, box))
-        if len(box) != 4:
-            return None
-
-        x1, y1, x2, y2 = box
-        x1, x2 = sorted((x1, x2))
-        y1, y2 = sorted((y1, y2))
-
-        x1 = max(0, min(max(0, w - 1), x1))
-        x2 = max(0, min(w, x2))
-        y1 = max(0, min(max(0, h - 1), y1))
-        y2 = max(0, min(h, y2))
-
-        class _BoolMask(np.ndarray):
-            def __new__(cls, input_array):
-                obj = np.asarray(input_array, dtype=bool).view(cls)
-                return obj
-
-            def __getitem__(self, item):
-                value = super().__getitem__(item)
-                if isinstance(value, np.bool_):
-                    return bool(value)
-                return value
-
-        mask = np.zeros((h, w), dtype=bool)
-        if x2 <= x1 or y2 <= y1:
-            return mask.view(_BoolMask)
-
-        left = max(0, min(w - 1, x1))
-        right = max(0, min(w - 1, x2 - 1))
-        top = max(0, min(h - 1, y1))
-        bottom = max(0, min(h - 1, y2 - 1))
-
-        mask[top:bottom + 1, left] = True
-        mask[top:bottom + 1, right] = True
-        mask[top, left:right + 1] = True
-        mask[bottom, left:right + 1] = True
-        return mask.view(_BoolMask)
-
-    def _build_alignment_mask(self, box, image_shape=None):
-        """Backward-compatible alias for border-only alignment sampling."""
-        if image_shape is not None:
-            return self._build_alignment_sampling_mask(box, image_shape)
-        return self._build_alignment_sampling_mask(box)
-
-    def _hit_test_roi(self, img_pt):
-        if img_pt is None or self._roi_box is None:
-            return None
-        return self._hit_test_handle(self._roi_box, img_pt)
-
     def _hit_test_ref_or_projection(self, img_pt):
         if img_pt is None:
             return (None, None, False, None, None)
@@ -13976,47 +11011,14 @@ class MainWindow(QtWidgets.QWidget):
         self._saved_ref_box1 = None
         self._saved_ref_box2 = None
         self._saved_ref_box3 = None
-        self._alignment_box = None
-        self._alignment_box_draw_mode = False
         self.ref_draw_target = 1
         # Reset dialog flag when clearing references
         self._ref_dialog_shown = False
         if getattr(self, "detector", None):
             self.detector.clear_reference()
-        self.ref_lbl.setText("Reference: Not set")
+        self.ref_lbl.setText("Ref: Not set")
         self._proj_pairs_cache = []
         self._set_idc_confirm_button_ready(False)
-
-    @QtCore.pyqtSlot()
-    def _reset_reference_and_overlay_state(self):
-        """Clear all current refs and generated inspection overlays so the user can redraw cleanly."""
-        try:
-            self._clear_reference1()
-            self._alignment_box = None
-            self._alignment_box_draw_mode = False
-            self._inspection_pos = ""
-            self._current_insp_location = None
-            self._die_count_greyscale_results = {}
-            self._last_displayed_box_states = {}
-            self._displayed_box_states_for_cmap.clear()
-            self._accumulated_insp_marks.clear()
-            self._displayed_boxes_for_cmap = set()
-            self._hide_prev_grid = False
-            self._roi_box = None
-            self._roi_draw_mode = False
-            self.ref_draw_mode = False
-            self.rubberband.hide()
-            self._rb_active = False
-            self.video_lbl.setCursor(Qt.ArrowCursor)
-            self._ref_dialog_shown = False
-            if hasattr(self, '_last_display_frame') and self._last_display_frame is not None:
-                self._show_frame(self._last_display_frame)
-            self._idc_refs_force_blue = False
-            self._idc_use_generated_cmap_for_live_overlay = False
-            self._begin_roi_selection()
-            logging.info("ðŸ”„ Reference and inspection overlays reset; user may redraw refs")
-        except Exception:
-            logging.exception("Failed to reset reference and inspection overlay state")
 
     def _try_autoload_model(self):
         # Only load model if:
@@ -14029,9 +11031,9 @@ class MainWindow(QtWidgets.QWidget):
             return
         
         if self._saved_ref_box1 is not None and not self.detect_paused:
-            # If Die Count mode, do not load model â€” allow operator to adjust Ref1 first
+            # If Die Count mode, do not load model — allow operator to adjust Ref1 first
             if getattr(self, '_current_inspection_mode', None) == "Die Count":
-                logging.info("ðŸ“‹ Die Count mode: Ref1 drawn - skipping auto model load; enabling edit handles")
+                logging.info("📋 Die Count mode: Ref1 drawn - skipping auto model load; enabling edit handles")
                 try:
                     # Allow immediate adjustment of the drawn reference
                     self.ref_edit_mode = True
@@ -14041,7 +11043,7 @@ class MainWindow(QtWidgets.QWidget):
                     pass
                 return
 
-            logging.debug("âœ… Ref1 drawn - loading model now (background)")
+            logging.debug("✅ Ref1 drawn - loading model now (background)")
 
             # Load model in a background thread to avoid blocking the GUI
             def _bg_load():
@@ -14058,7 +11060,7 @@ class MainWindow(QtWidgets.QWidget):
                         # Mode label display removed
                     except Exception:
                         pass
-                    logging.debug("âœ… Background model load completed")
+                    logging.debug("✅ Background model load completed")
                 except Exception:
                     logging.exception("Background model load failed")
 
@@ -14105,177 +11107,6 @@ class MainWindow(QtWidgets.QWidget):
                         self._show_frame(self._last_display_frame)
                     return True
                 return False
-
-            modifiers = getattr(event, 'modifiers', None)
-            ctrl_pressed = False
-            if callable(modifiers):
-                try:
-                    ctrl_pressed = bool(modifiers() & QtCore.Qt.ControlModifier)
-                except Exception:
-                    ctrl_pressed = bool(QtWidgets.QApplication.keyboardModifiers() & QtCore.Qt.ControlModifier)
-            if ctrl_pressed and self._roi_box is not None:
-                if et == QtCore.QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
-                    img_pt = self._label_local_to_image_xy(event.pos())
-                    handle = self._hit_test_roi(img_pt) or 'move'
-                    self._roi_dragging = {
-                        'origin_img': img_pt,
-                        'start_roi': tuple(self._roi_box),
-                        'handle': handle,
-                    }
-                    self.video_lbl.setCursor(self._cursor_for_handle(handle))
-                    return True
-
-                if et == QtCore.QEvent.MouseMove and getattr(self, '_roi_dragging', None) is not None:
-                    drag = self._roi_dragging
-                    start_roi = drag['start_roi']
-                    origin_img = drag['origin_img']
-                    handle = drag.get('handle', 'move')
-                    current_img = self._label_local_to_image_xy(event.pos())
-                    if current_img and origin_img:
-                        dx = current_img[0] - origin_img[0]
-                        dy = current_img[1] - origin_img[1]
-                        h, w = self._last_frame_shape if self._last_frame_shape is not None else (0, 0)
-                        x1, y1, x2, y2 = map(float, start_roi)
-                        nx1, ny1, nx2, ny2 = x1, y1, x2, y2
-
-                        if handle == 'move':
-                            nx1 = max(0, min(w, x1 + dx))
-                            ny1 = max(0, min(h, y1 + dy))
-                            nx2 = max(0, min(w, x2 + dx))
-                            ny2 = max(0, min(h, y2 + dy))
-                        else:
-                            if 'n' in handle:
-                                ny1 = max(0, min(h, y1 + dy))
-                            if 's' in handle:
-                                ny2 = max(0, min(h, y2 + dy))
-                            if 'w' in handle:
-                                nx1 = max(0, min(w, x1 + dx))
-                            if 'e' in handle:
-                                nx2 = max(0, min(w, x2 + dx))
-
-                        min_w = 8
-                        min_h = 8
-                        if nx2 - nx1 < min_w:
-                            if 'e' in handle:
-                                nx2 = nx1 + min_w
-                            elif 'w' in handle:
-                                nx1 = nx2 - min_w
-                        if ny2 - ny1 < min_h:
-                            if 's' in handle:
-                                ny2 = ny1 + min_h
-                            elif 'n' in handle:
-                                ny1 = ny2 - min_h
-
-                        if nx2 > nx1 and ny2 > ny1:
-                            self._roi_box = (int(nx1), int(ny1), int(nx2), int(ny2))
-                            if self._last_display_frame is not None:
-                                self._show_frame(self._last_display_frame)
-                    return True
-
-                if et == QtCore.QEvent.MouseButtonRelease and event.button() == Qt.LeftButton and getattr(self, '_roi_dragging', None) is not None:
-                    self._roi_dragging = None
-                    self.video_lbl.setCursor(Qt.ArrowCursor)
-                    return True
-
-            if self._roi_draw_mode:
-                if et == QtCore.QEvent.MouseButtonPress:
-                    if event.button() == Qt.LeftButton:
-                        self._rb_origin_local_pos = event.pos()
-                        self._rb_active = True
-                        self.rubberband.setGeometry(QtCore.QRect(self._rb_origin_local_pos, QtCore.QSize()))
-                        self.rubberband.show()
-                        return True
-                    elif event.button() == Qt.RightButton:
-                        self.rubberband.hide()
-                        self._rb_active = False
-                        self._roi_draw_mode = False
-                        self.video_lbl.setCursor(Qt.ArrowCursor)
-                        return True
-
-                if et == QtCore.QEvent.MouseMove and self._rb_active and self._rb_origin_local_pos is not None:
-                    rect = QtCore.QRect(self._rb_origin_local_pos, event.pos()).normalized()
-                    self.rubberband.setGeometry(rect)
-                    return True
-
-                if et == QtCore.QEvent.MouseButtonRelease and event.button() == Qt.LeftButton and self._rb_active:
-                    rb_rect_local = QtCore.QRect(self._rb_origin_local_pos, event.pos()).normalized()
-                    self.rubberband.hide()
-                    self._rb_active = False
-                    self._roi_draw_mode = False
-                    p1_img = self._label_local_to_image_xy(rb_rect_local.topLeft())
-                    p2_img = self._label_local_to_image_xy(rb_rect_local.bottomRight())
-                    if p1_img and p2_img:
-                        x1, y1 = p1_img
-                        x2, y2 = p2_img
-                        if (abs(x2 - x1) >= 4) and (abs(y2 - y1) >= 4):
-                            roi_box = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
-                            self._finish_roi_selection(roi_box)
-                            return True
-                    QtWidgets.QToolTip.showText(
-                        self.mapToGlobal(QtCore.QPoint(40, 60)),
-                        "ROI too small. Draw a larger blue selection region."
-                    )
-                    self.video_lbl.setCursor(Qt.ArrowCursor)
-                    return True
-
-            if self._alignment_box_draw_mode:
-                if et == QtCore.QEvent.MouseButtonPress:
-                    if event.button() == Qt.LeftButton:
-                        self._rb_origin_local_pos = event.pos()
-                        self._rb_active = True
-                        self.rubberband.setGeometry(QtCore.QRect(self._rb_origin_local_pos, QtCore.QSize()))
-                        self.rubberband.show()
-                        return True
-                    elif event.button() == Qt.RightButton:
-                        self.rubberband.hide()
-                        self._rb_active = False
-                        self._alignment_box_draw_mode = False
-                        self.video_lbl.setCursor(Qt.ArrowCursor)
-                        self._hide_prev_grid = False
-                        return True
-
-                if et == QtCore.QEvent.MouseMove and self._rb_active and self._rb_origin_local_pos is not None:
-                    rect = QtCore.QRect(self._rb_origin_local_pos, event.pos()).normalized()
-                    self.rubberband.setGeometry(rect)
-                    return True
-
-                if et == QtCore.QEvent.MouseButtonRelease and event.button() == Qt.LeftButton and self._rb_active:
-                    rb_rect_local = QtCore.QRect(self._rb_origin_local_pos, event.pos()).normalized()
-                    self.rubberband.hide()
-                    self._rb_active = False
-                    self._alignment_box_draw_mode = False
-                    self.video_lbl.setCursor(Qt.ArrowCursor)
-
-                    p1_img = self._label_local_to_image_xy(rb_rect_local.topLeft())
-                    p2_img = self._label_local_to_image_xy(rb_rect_local.bottomRight())
-                    if p1_img and p2_img:
-                        x1, y1 = p1_img
-                        x2, y2 = p2_img
-                        if (abs(x2 - x1) >= 4) and (abs(y2 - y1) >= 4):
-                            box = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
-                            if not self._is_box_in_roi(box):
-                                QtWidgets.QToolTip.showText(
-                                    self.mapToGlobal(QtCore.QPoint(40, 60)),
-                                    "âš ï¸ Alignment box must be fully inside the blue ROI."
-                                )
-                                self._hide_prev_grid = False
-                                if self._last_display_frame is not None:
-                                    self._show_frame(self._last_display_frame)
-                                return True
-                            self._alignment_box = box
-                            self._hide_prev_grid = False
-                            if self._last_display_frame is not None:
-                                self._show_frame(self._last_display_frame)
-                            return True
-
-                    QtWidgets.QToolTip.showText(
-                        self.mapToGlobal(QtCore.QPoint(40, 60)),
-                        "âš ï¸ Alignment box too small. Try again."
-                    )
-                    self._hide_prev_grid = False
-                    if self._last_display_frame is not None:
-                        self._show_frame(self._last_display_frame)
-                    return True
 
             # Block reference drawing if dialog not shown
             if not self._ref_dialog_shown and self.ref_draw_mode:
@@ -14444,16 +11275,6 @@ class MainWindow(QtWidgets.QWidget):
                         x2, y2 = p2_img
                         if (abs(x2 - x1) >= 4) and (abs(y2 - y1) >= 4):
                             box = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
-                            if not self._is_box_in_roi(box):
-                                QtWidgets.QToolTip.showText(
-                                    self.mapToGlobal(QtCore.QPoint(40, 60)),
-                                    "âš ï¸ Reference box must be fully inside the blue ROI."
-                                )
-                                self._wheel_cooldown_until = time.time() + 0.5
-                                self._hide_prev_grid = False
-                                if self._last_display_frame is not None:
-                                    self._show_frame(self._last_display_frame)
-                                return True
                             current_mode = getattr(self, '_current_inspection_mode', None)
                             if current_mode == "Die Count":
                                 # Die Count mode: estimate based on Ref1 and store it for subsequent refs
@@ -14477,15 +11298,7 @@ class MainWindow(QtWidgets.QWidget):
                                                 ref_count = 3
                                     except Exception:
                                         ref_count = 3
-                                    # Allow user selection to override the auto-estimate
-                                    try:
-                                        user_sel = getattr(self, '_selected_ref_count', None)
-                                        if isinstance(user_sel, int) and user_sel in (1, 2, 3):
-                                            ref_count = int(user_sel)
-                                    except Exception:
-                                        pass
-
-                                    # store estimate (or user choice) for use when handling Ref2
+                                    # store estimate for use when handling Ref2
                                     try:
                                         self._estimated_die_count_fit = int(ref_count)
                                     except Exception:
@@ -14495,7 +11308,7 @@ class MainWindow(QtWidgets.QWidget):
                                         self.ref_draw_target = 4
                                         self.ref_draw_mode = False
                                         self._hide_prev_grid = False
-                                        self.ref_lbl.setText("Refs: âœ… Set")
+                                        self.ref_lbl.setText("Refs: ✅ Set")
                                         QtWidgets.QToolTip.showText(
                                             self.mapToGlobal(QtCore.QPoint(40, 60)),
                                             "Saved Ref1. IDC reference drawing complete."
@@ -14525,7 +11338,7 @@ class MainWindow(QtWidgets.QWidget):
                                         self.ref_draw_target = 4
                                         self.ref_draw_mode = False
                                         self._hide_prev_grid = False
-                                        self.ref_lbl.setText("Refs: âœ… Set")
+                                        self.ref_lbl.setText("Refs: ✅ Set")
                                         QtWidgets.QToolTip.showText(
                                             self.mapToGlobal(QtCore.QPoint(40, 60)),
                                             "Saved Ref2. IDC reference drawing complete."
@@ -14534,7 +11347,7 @@ class MainWindow(QtWidgets.QWidget):
                                             self._show_frame(self._last_display_frame)
                                         self._set_idc_confirm_button_ready(True)
                                         return True
-                                    # otherwise consider requesting Ref3 â€” but only if it can fit
+                                    # otherwise consider requesting Ref3 — but only if it can fit
                                     try:
                                         # Determine if a Ref3 box (directly below Ref1, same size) would fit in the frame
                                         r1 = getattr(self, '_saved_ref_box1', None)
@@ -14544,7 +11357,7 @@ class MainWindow(QtWidgets.QWidget):
                                             box_h = max(1, int(r1y2 - r1y1))
                                             # Ref3 top would be at r1y2, bottom at r1y2 + box_h
                                             if (r1y2 + box_h) <= fh:
-                                                # fits vertically â€” request Ref3
+                                                # fits vertically — request Ref3
                                                 self.ref_draw_target = 3
                                                 self.ref_lbl.setText(f"Refs: 2/{ref_count} set")
                                                 QtWidgets.QToolTip.showText(
@@ -14558,11 +11371,11 @@ class MainWindow(QtWidgets.QWidget):
                                                     self._show_frame(self._last_display_frame)
                                                 return True
                                             else:
-                                                # Ref3 cannot fit vertically â€” treat drawing as complete
+                                                # Ref3 cannot fit vertically — treat drawing as complete
                                                 self.ref_draw_target = 4
                                                 self.ref_draw_mode = False
                                                 self._hide_prev_grid = False
-                                                self.ref_lbl.setText("Refs: âœ… Set")
+                                                self.ref_lbl.setText("Refs: ✅ Set")
                                                 QtWidgets.QToolTip.showText(
                                                     self.mapToGlobal(QtCore.QPoint(40, 60)),
                                                     "Saved Ref2. IDC reference drawing complete (Ref3 cannot fit)."
@@ -14590,7 +11403,7 @@ class MainWindow(QtWidgets.QWidget):
                                     self.ref_draw_target = 4
                                     self.ref_draw_mode = False
                                     self._hide_prev_grid = False
-                                    self.ref_lbl.setText("Refs: âœ… Set")
+                                    self.ref_lbl.setText("Refs: ✅ Set")
                                     QtWidgets.QToolTip.showText(
                                         self.mapToGlobal(QtCore.QPoint(40, 60)),
                                         "Saved Ref3. IDC reference drawing complete."
@@ -14603,9 +11416,9 @@ class MainWindow(QtWidgets.QWidget):
                             if getattr(self, "detector", None):
                                 ok = self.detector.set_reference_box(self._saved_ref_box1)
                                 if ok:
-                                    self.ref_lbl.setText("Reference: Set")
+                                    self.ref_lbl.setText("Ref: ✅ Set")
                             else:
-                                self.ref_lbl.setText("Reference: Set")
+                                self.ref_lbl.setText("Ref: ✅ Set")
                             # If in Die Count mode, immediately allow editing of the drawn ref
                             if getattr(self, '_current_inspection_mode', None) == "Die Count":
                                 try:
@@ -14635,13 +11448,13 @@ class MainWindow(QtWidgets.QWidget):
                             # Show tooltip warning instead of blocking dialog
                             QtWidgets.QToolTip.showText(
                                 self.mapToGlobal(QtCore.QPoint(40, 60)),
-                                "âš ï¸ Reference too small. Try again."
+                                "⚠️ Reference too small. Try again."
                             )
                     else:
                         # Show tooltip warning instead of blocking dialog
                         QtWidgets.QToolTip.showText(
                             self.mapToGlobal(QtCore.QPoint(40, 60)),
-                            "âš ï¸ Please draw inside the video area."
+                            "⚠️ Please draw inside the video area."
                         )
 
                     self._wheel_cooldown_until = time.time() + 0.5
@@ -14771,7 +11584,7 @@ class MainWindow(QtWidgets.QWidget):
             # Only allow drawing if dialog is active or user clicks button to start dialog
             if not self._ref_dialog_shown:
                 # Show a prompt to remind user to use the dialog
-                msg = "âš ï¸ Please wait for the 'Draw Reference Boxes' dialog to appear, then click OK to start drawing."
+                msg = "⚠️ Please wait for the 'Draw Reference Boxes' dialog to appear, then click OK to start drawing."
                 logging.warning(msg)
                 QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(40, 30)), msg)
                 return
@@ -14792,7 +11605,7 @@ class MainWindow(QtWidgets.QWidget):
         except Exception as e:
             logging.exception("Ref button failed: %s", e)
             # Just log the error, don't show blocking dialog
-            tooltip_msg = f"âš ï¸ Error: {str(e)[:60]}"
+            tooltip_msg = f"⚠️ Error: {str(e)[:60]}"
             QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(40, 60)), tooltip_msg)
 
     def _update_info_labels(self):
@@ -14837,12 +11650,12 @@ class MainWindow(QtWidgets.QWidget):
         Always keep `_current_inspection_mode` as IDI and update controls.
         """
         try:
-            logging.info("ðŸ”¹ Enforcing Die Count mode; mode selection dialog removed")
-            self._current_inspection_mode = "Die Count"
-            self._update_controls_for_mode("Die Count")
+            logging.info("🔹 Enforcing IDI mode; mode selection dialog removed")
+            self._current_inspection_mode = "IDI"
+            self._update_controls_for_mode("IDI")
         except Exception as e:
-            logging.error(f"âŒ Error enforcing Die Count mode: {e}")
-            self._current_inspection_mode = "Die Count"
+            logging.error(f"❌ Error enforcing IDI mode: {e}")
+            self._current_inspection_mode = "IDI"
 
     def _update_controls_for_mode(self, mode: str):
         """Show/hide detection controls based on inspection mode.
@@ -14894,14 +11707,15 @@ class MainWindow(QtWidgets.QWidget):
                 logging.debug(f"[Slider Reload] Coverage from config: min={coverage_min_raw}, max={coverage_max_raw}")
                 logging.debug(f"[Slider Reload] Coverage final values: {coverage_min}-{coverage_max}%")
                 
-                if hasattr(self, 'greyscale_coverage_threshold_slider'):
-                    self._coverage_threshold = coverage_max
-                    self._coverage_range_min = 0.0
+                if hasattr(self, 'greyscale_coverage_range_slider'):
+                    self._coverage_range_min = coverage_min
                     self._coverage_range_max = coverage_max
-                    self.greyscale_coverage_threshold_slider.set_value(int(coverage_max))
-                    logging.debug(f"[Slider Reload] Set coverage threshold slider to: {int(coverage_max)}")
-                    if hasattr(self, 'greyscale_coverage_value_lbl'):
-                        self.greyscale_coverage_value_lbl.setText(f"{int(coverage_max)}%")
+                    self.greyscale_coverage_range_slider.set_values(int(coverage_min), int(coverage_max))
+                    logging.debug(f"[Slider Reload] Set coverage slider to: {int(coverage_min)}-{int(coverage_max)}")
+                    if hasattr(self, 'greyscale_coverage_min_value_lbl'):
+                        self.greyscale_coverage_min_value_lbl.setText(f"{int(coverage_min)}%")
+                    if hasattr(self, 'greyscale_coverage_max_value_lbl'):
+                        self.greyscale_coverage_max_value_lbl.setText(f"{int(coverage_max)}%")
 
                 # Reload small ink dot range from mode config
                 small_min_raw = mode_cfg.get("small_min_pct", SMALL_MIN_DEFAULT)
@@ -14930,7 +11744,7 @@ class MainWindow(QtWidgets.QWidget):
                     self.missing_timing_spin.blockSignals(False)
                 logging.debug(f"[Slider Reload] Missing response delay final value: {missing_delay:.2f}s")
                 
-                logging.info(f"âœ… Reloaded greyscale sliders for {mode_name} mode: intensity {intensity_min}-{intensity_max}%, coverage {int(coverage_min)}-{int(coverage_max)}%")
+                logging.info(f"✅ Reloaded greyscale sliders for {mode_name} mode: intensity {intensity_min}-{intensity_max}%, coverage {int(coverage_min)}-{int(coverage_max)}%")
             except Exception as e:
                 logging.warning(f"Failed to reload greyscale sliders on mode change: {e}", exc_info=True)
             
@@ -14985,29 +11799,19 @@ class MainWindow(QtWidgets.QWidget):
             
             # Show/hide model status label (only in IDI mode)
             if hasattr(self, 'model_status_lbl'):
-                self.model_status_lbl.setVisible(False)
+                self.model_status_lbl.setVisible(is_idi_mode)
             
-            # Show inkdot position label only in IDI mode (hide for Die Count)
+            # Show inkdot position label (only in IDI mode, in status bar next to Ref state)
             if hasattr(self, 'info_inkdot_result_lbl'):
-                self.info_inkdot_result_lbl.setVisible(False)
+                self.info_inkdot_result_lbl.setVisible(is_idi_mode)
 
             if hasattr(self, 'idc_die_count_lbl'):
                 self.idc_die_count_lbl.setVisible(is_die_count)
-            if hasattr(self, 'idc_die_count_status_lbl'):
-                self.idc_die_count_status_lbl.setVisible(is_die_count)
             if hasattr(self, 'idc_confirm_btn'):
                 self.idc_confirm_btn.setVisible(is_die_count)
                 if not is_die_count:
                     self.idc_confirm_btn.setEnabled(False)
                     self.idc_confirm_btn.setText('Generate cmap')
-            if hasattr(self, 'track_in_btn'):
-                self.track_in_btn.setVisible(is_die_count)
-            if hasattr(self, 'ref_reset_btn'):
-                self.ref_reset_btn.setVisible(is_die_count)
-                if not is_die_count:
-                    self.ref_reset_btn.setEnabled(False)
-            if hasattr(self, 'gpu_group'):
-                self.gpu_group.setVisible(False)
             
             # Bad inking cooldown is hidden from UI in all modes
             if hasattr(self, 'badInking_cd'):
@@ -15015,13 +11819,14 @@ class MainWindow(QtWidgets.QWidget):
                 if hasattr(self, 'badInking_cd_lbl'):
                     self.badInking_cd_lbl.setVisible(False)
             
-            # Show greyscale detection controls only in Die Count mode and IDI if needed.
-            show_greyscale_controls = is_die_count or is_idi_mode
+            # Show greyscale detection controls in BOTH modes
+            # (Die Count must not show empty rows).
+            show_greyscale_controls = (is_idi_mode or is_die_count)
             greyscale_controls = [
                 ('greyscale_intensity_range_slider', None),
                 ('greyscale_min_value_lbl', None),
                 ('greyscale_max_value_lbl', None),
-                ('greyscale_coverage_threshold_slider', None),
+                ('greyscale_coverage_range_slider', None),
                 ('missing_timing_spin', None),
                 ('detect_missing_check', None)
             ]
@@ -15034,33 +11839,7 @@ class MainWindow(QtWidgets.QWidget):
             
             # Hide inference_delay in Die Count mode (IDI-specific, model-based only)
             if hasattr(self, 'period_inference_spin'):
-                self.period_inference_spin.setVisible(False)
-            
-            # Hide blur threshold and unrelated controls in Die Count mode
-            if hasattr(self, 'blur_spin'):
-                self.blur_spin.setVisible(False)
-            if hasattr(self, 'blur_lbl'):
-                self.blur_lbl.setVisible(False)
-            if hasattr(self, 'detect_shape_check'):
-                self.detect_shape_check.setVisible(False)
-            if hasattr(self, 'detect_small_check'):
-                self.detect_small_check.setVisible(False)
-            if hasattr(self, 'small_range_slider'):
-                self.small_range_slider.setVisible(False)
-            if hasattr(self, 'small_min_value_lbl'):
-                self.small_min_value_lbl.setVisible(False)
-            if hasattr(self, 'small_max_value_lbl'):
-                self.small_max_value_lbl.setVisible(False)
-            if hasattr(self, 'detect_intersect_check'):
-                self.detect_intersect_check.setVisible(False)
-            if hasattr(self, 'intersect_accept_spin'):
-                self.intersect_accept_spin.setVisible(False)
-            if hasattr(self, 'grid_check'):
-                self.grid_check.setVisible(False)
-            if hasattr(self, 'detect_missing_check'):
-                self.detect_missing_check.setVisible(False)
-            if hasattr(self, 'force_pass_check'):
-                self.force_pass_check.setVisible(False)
+                self.period_inference_spin.setVisible(is_idi_mode)
             
             # HIDE SMALL INK DOT DETECTION COMPLETELY IN DIE COUNT MODE (not needed for IDC)
             # Hide the checkbox and slider controls
@@ -15095,7 +11874,7 @@ class MainWindow(QtWidgets.QWidget):
                 except Exception:
                     pass
             
-            # Hide the entire form row (label + field) for intersect accept in Die Count mode
+            # Hide the entire form row (label + field) for intersect accept in IDC mode
             if hasattr(self, '_intersect_accept_row_index') and hasattr(self, 'controls_widget'):
                 try:
                     group = self.controls_widget.findChild(QtWidgets.QGroupBox)
@@ -15106,9 +11885,9 @@ class MainWindow(QtWidgets.QWidget):
                                 label_item = layout.itemAt(row_idx, QtWidgets.QFormLayout.LabelRole)
                                 field_item = layout.itemAt(row_idx, QtWidgets.QFormLayout.FieldRole)
                                 if label_item and label_item.widget():
-                                    label_item.widget().setVisible(False)
+                                    label_item.widget().setVisible(is_idi_mode)
                                 if field_item and field_item.widget():
-                                    field_item.widget().setVisible(False)
+                                    field_item.widget().setVisible(is_idi_mode)
                             except Exception:
                                 pass
                 except Exception:
@@ -15135,8 +11914,8 @@ class MainWindow(QtWidgets.QWidget):
                                         greyscale_widgets.append(self.greyscale_min_value_lbl)
                                     if hasattr(self, 'greyscale_max_value_lbl'):
                                         greyscale_widgets.append(self.greyscale_max_value_lbl)
-                                    if hasattr(self, 'greyscale_coverage_threshold_slider'):
-                                        greyscale_widgets.append(self.greyscale_coverage_threshold_slider)
+                                    if hasattr(self, 'greyscale_coverage_range_slider'):
+                                        greyscale_widgets.append(self.greyscale_coverage_range_slider)
                                     if hasattr(self, 'missing_timing_spin'):
                                         greyscale_widgets.append(self.missing_timing_spin)
                                     if hasattr(self, 'period_inference_spin'):
@@ -15158,9 +11937,9 @@ class MainWindow(QtWidgets.QWidget):
                     pass
             
             if is_die_count:
-                logging.info("ðŸ“‹ Die Count mode: hiding model-related detection controls")
+                logging.info("📋 Die Count mode: hiding model-related detection controls")
             else:
-                logging.info("ðŸ”§ IDI mode: showing all detection controls")
+                logging.info("🔧 IDI mode: showing all detection controls")
                 
         except Exception as e:
             logging.error(f"Error updating controls for mode '{mode}': {e}")
@@ -15171,24 +11950,29 @@ class MainWindow(QtWidgets.QWidget):
             selected_mode = mode or str(getattr(self, '_current_inspection_mode', 'IDI') or 'IDI').strip()
             camera_by_mode = self.config.get('camera_by_mode', {}) if isinstance(self.config.get('camera_by_mode'), dict) else {}
             mode_cam_cfg = camera_by_mode.get(selected_mode)
-            if not isinstance(mode_cam_cfg, dict):
-                # Die Count is the only supported camera profile; keep its
-                # resolution settings for any legacy mode lookup as well.
-                mode_cam_cfg = camera_by_mode.get('Die Count')
             if isinstance(mode_cam_cfg, dict):
-                camera_cfg = dict(mode_cam_cfg)
-            else:
-                top_level_cam = self.config.get('camera', {})
-                camera_cfg = dict(top_level_cam) if isinstance(top_level_cam, dict) else {}
-            if selected_mode == 'Die Count':
-                camera_cfg['backend'] = 'opencv'
-            return camera_cfg
+                return mode_cam_cfg
+            top_level_cam = self.config.get('camera', {})
+            return top_level_cam if isinstance(top_level_cam, dict) else {}
         except Exception:
-            return {'backend': 'opencv'}
+            return {}
 
     def _apply_camera_config_to_ui(self):
-        # No backend selector in Die Count mode; camera stays OpenCV only.
-        return
+        # Update the camera backend selector to reflect the current mode camera config.
+        try:
+            if not hasattr(self, 'camera_selector'):
+                return
+            current_backend = str(self._get_camera_config().get('backend', 'opencv')).lower()
+            self.camera_selector.blockSignals(True)
+            self.camera_selector.setCurrentIndex(1 if current_backend == 'baumer' else 0)
+        except Exception:
+            pass
+        finally:
+            try:
+                if hasattr(self, 'camera_selector'):
+                    self.camera_selector.blockSignals(False)
+            except Exception:
+                pass
 
     @QtCore.pyqtSlot(int)
     def _on_camera_backend_changed(self, index: int):
@@ -15204,7 +11988,7 @@ class MainWindow(QtWidgets.QWidget):
             if selected_backend == current_backend:
                 return  # No change needed
             
-            logging.info(f"ðŸ“· Camera backend change requested: {current_backend} -> {selected_backend}")
+            logging.info(f"📷 Camera backend change requested: {current_backend} -> {selected_backend}")
             
             # Show confirmation dialog
             confirm_msg = QtWidgets.QMessageBox(self)
@@ -15229,7 +12013,7 @@ class MainWindow(QtWidgets.QWidget):
             confirm_msg.setDefaultButton(QtWidgets.QMessageBox.Cancel)
             
             if confirm_msg.exec_() != QtWidgets.QMessageBox.Ok:
-                logging.info(f"ðŸ“· Camera backend change cancelled")
+                logging.info(f"📷 Camera backend change cancelled")
                 try:
                     self.camera_selector.blockSignals(True)
                     self.camera_selector.setCurrentIndex(0 if current_backend == "opencv" else 1)
@@ -15253,7 +12037,7 @@ class MainWindow(QtWidgets.QWidget):
 
                 with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
                     json.dump(self.config, f, indent=4)
-                logging.info(f"ðŸ”„ Persisted camera backend -> {selected_backend} (config.json)")
+                logging.info(f"🔄 Persisted camera backend -> {selected_backend} (config.json)")
                 
                 # Notify user that restart is required
                 restart_msg = QtWidgets.QMessageBox(self)
@@ -15356,7 +12140,7 @@ class MainWindow(QtWidgets.QWidget):
                 "QLabel { color: white; background-color: #28a745; border-radius: 10px; padding: 4px 10px; font-weight: bold; font-size: 11px; }"
             )
         elif time_since_command is not None and time_since_command <= inactivity_timeout:
-            # Socket not connected but within inactivity timeout â€” waiting for reconnection
+            # Socket not connected but within inactivity timeout — waiting for reconnection
             self.network_status_lbl.setText("Waiting")
             self.network_status_lbl.setStyleSheet(
                 "QLabel { color: white; background-color: #fd7e14; border-radius: 10px; padding: 4px 10px; font-weight: bold; font-size: 11px; }"
@@ -15452,8 +12236,8 @@ class MainWindow(QtWidgets.QWidget):
             
             ip_status = "YES" if enable_server else "NO"
             
-            logging.info(f"ðŸŸ¢ Session ready ({TINK_ID}) Mask: {mask_set}, Part: {part_id}, Lot: {lot_id}, Session: {session}")
-            logging.info(f"ðŸ“¡ Network IP Address: {server_host}:{server_port} | Enabled: {ip_status}")
+            logging.info(f"🟢 Session ready ({TINK_ID}) Mask: {mask_set}, Part: {part_id}, Lot: {lot_id}, Session: {session}")
+            logging.info(f"📡 Network IP Address: {server_host}:{server_port} | Enabled: {ip_status}")
             
             self._update_info_labels()
             self._update_network_status_labels()
@@ -15464,78 +12248,6 @@ class MainWindow(QtWidgets.QWidget):
                 QtWidgets.QMessageBox.critical(self, "Error", f"Failed to prepare session:\n{e}")
             return False
 
-    @QtCore.pyqtSlot(str, str, str, str)
-    def show_insp_result_review_dialog(self, inst_name: str, pos: str, result: str, summary: str) -> bool:
-        """Show a blocking review dialog with the processed grid result list before ACK is sent."""
-        if QtCore.QThread.currentThread() is not self.thread():
-            try:
-                # Prepare a place to receive the result from the GUI thread.
-                # Use a simple attribute on the main window since
-                # BlockingQueuedConnection will block until the slot returns.
-                self._last_insp_review_result = False
-                QtCore.QMetaObject.invokeMethod(
-                    self,
-                    '_show_insp_result_review_dialog_on_ui_thread',
-                    QtCore.Qt.BlockingQueuedConnection,
-                    QtCore.Q_ARG(str, inst_name),
-                    QtCore.Q_ARG(str, pos),
-                    QtCore.Q_ARG(str, result),
-                    QtCore.Q_ARG(str, summary),
-                )
-                return bool(getattr(self, '_last_insp_review_result', False))
-            except Exception:
-                logging.exception('Failed to marshal inspection review dialog to GUI thread; falling back to direct dialog creation')
-
-        return self._show_insp_result_review_dialog_on_ui_thread(inst_name, pos, result, summary)
-
-    @QtCore.pyqtSlot(str, str, str, str)
-    def _show_insp_result_review_dialog_on_ui_thread(self, inst_name: str, pos: str, result: str, summary: str) -> bool:
-        """Create the dialog on the GUI thread without a cross-thread parent."""
-        try:
-            dialog = QtWidgets.QDialog(None)
-            dialog.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
-            dialog.setWindowTitle(f"Inspection Review: {inst_name} @ {pos or 'N/A'}")
-            dialog.setModal(True)
-            dialog.resize(500, 420)
-            dialog.setWindowFlags(dialog.windowFlags() | QtCore.Qt.WindowSystemMenuHint | QtCore.Qt.WindowTitleHint)
-
-            layout = QtWidgets.QVBoxLayout(dialog)
-            title = QtWidgets.QLabel(f"{inst_name} result review")
-            title.setStyleSheet("font-weight: bold; font-size: 12px;")
-            layout.addWidget(title)
-
-            meta = QtWidgets.QLabel(f"POS: {pos or 'N/A'}   RESULT: {str(result or 'P').upper()}")
-            layout.addWidget(meta)
-
-            text_edit = QtWidgets.QPlainTextEdit()
-            text_edit.setReadOnly(True)
-            text_edit.setPlainText(summary or "No processed grid results available.")
-            layout.addWidget(text_edit)
-
-            button_box = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
-            button_box.accepted.connect(dialog.accept)
-            button_box.rejected.connect(dialog.reject)
-            layout.addWidget(button_box)
-
-            result_code = dialog.exec_()
-            accepted = result_code == QtWidgets.QDialog.Accepted
-            # Store the result so callers marshalled via BlockingQueuedConnection
-            # can read the outcome after invokeMethod returns.
-            try:
-                self._last_insp_review_result = bool(accepted)
-            except Exception:
-                # If the main window has been destroyed or attribute can't be set,
-                # ignore and continue returning the dialog result.
-                pass
-            if accepted:
-                logging.info(f"âœ… Inspection review accepted for {inst_name} POS={pos}: Result={result}")
-            else:
-                logging.warning(f"âš ï¸ Inspection review cancelled for {inst_name} POS={pos}")
-            return accepted
-        except Exception:
-            logging.exception('Failed to show processed-grid inspection review dialog')
-            return True
-
     @QtCore.pyqtSlot()
     def show_ref_dialog(self):
         """Show reference drawing dialog on main thread for INKDOT_DISTANCE.
@@ -15545,53 +12257,22 @@ class MainWindow(QtWidgets.QWidget):
         Creates the ReferenceDrawingDialog and displays it without blocking.
         """
         try:
-            pending = getattr(self, '_pending_ref_dialog', None)
-            if pending is not None:
-                try:
-                    # If the pending dialog exists but is no longer visible, clear it and continue
-                    if not getattr(pending, 'isVisible', lambda: False)() or not pending.isVisible():
-                        try:
-                            pending.deleteLater()
-                        except Exception:
-                            pass
-                        try:
-                            self._pending_ref_dialog = None
-                        except Exception:
-                            pass
-                    else:
-                        # Already visible - bring to front and skip creating another
-                        try:
-                            pending.raise_()
-                            pending.activateWindow()
-                        except Exception:
-                            pass
-                        logging.info('âœ… Reference dialog already pending and visible, skipping duplicate show_ref_dialog')
-                        return
-                except Exception:
-                    # On any issue, clear the pending reference and continue
-                    try:
-                        self._pending_ref_dialog = None
-                    except Exception:
-                        pass
+            if getattr(self, '_pending_ref_dialog', None) is not None:
+                logging.info('✅ Reference dialog already pending, skipping duplicate show_ref_dialog')
+                return
             if getattr(self, '_saved_ref_box1', None) is not None:
-                logging.info('ðŸ“‹ INKDOT_DISTANCE: clearing previous reference for fresh dialog')
+                logging.info('📋 INKDOT_DISTANCE: clearing previous reference for fresh dialog')
                 self._saved_ref_box1 = None
                 self._saved_ref_box2 = None
                 self._ref_dialog_shown = False
                 self.ref_draw_mode = False
                 self.ref_draw_target = 1
                 self._hide_prev_grid = True
-
-            # Clear prior IDC spacing history so a fresh ref selection does not
-            # inherit stale gap values from the previous cycle and trigger false
-            # warnings on the next layout redraw.
-            self._last_idc_raw_x_gap = None
-            self._last_idc_raw_y_gap = None
             # Load model when dialog pops up
             if hasattr(self, "_load_model"):
                 try:
                     QtCore.QTimer.singleShot(0, self._load_model)
-                    logging.info("ðŸ“‹ Scheduled model load when reference dialog shown")
+                    logging.info("📋 Scheduled model load when reference dialog shown")
                 except Exception:
                     try:
                         QtCore.QMetaObject.invokeMethod(self, "_load_model", QtCore.Qt.QueuedConnection)
@@ -15616,10 +12297,10 @@ class MainWindow(QtWidgets.QWidget):
 
             dialog.finished.connect(cleanup)
             dialog.show()
-            logging.info('ðŸ“‹ Reference drawing dialog shown for INKDOT_DISTANCE command')
+            logging.info('📋 Reference drawing dialog shown for INKDOT_DISTANCE command')
 
         except Exception as e:
-            logging.error(f"âŒ Error in show_ref_dialog: {e}")
+            logging.error(f"❌ Error in show_ref_dialog: {e}")
 
     @QtCore.pyqtSlot()
     def show_ref_dialog_die_count(self):
@@ -15631,57 +12312,16 @@ class MainWindow(QtWidgets.QWidget):
         - Used when INKDOT_DISTANCE command is received in Die Count mode
         """
         try:
-            logging.info("ðŸ“‹ Die Count mode: Showing reference drawing dialog for INKDOT_DISTANCE")
+            logging.info("📋 Die Count mode: Showing reference drawing dialog for INKDOT_DISTANCE")
             
-            pending = getattr(self, '_pending_ref_dialog', None)
-            if pending is not None:
-                try:
-                    if not getattr(pending, 'isVisible', lambda: False)() or not pending.isVisible():
-                        try:
-                            pending.deleteLater()
-                        except Exception:
-                            pass
-                        try:
-                            self._pending_ref_dialog = None
-                        except Exception:
-                            pass
-                    else:
-                        try:
-                            pending.raise_()
-                            pending.activateWindow()
-                        except Exception:
-                            pass
-                        logging.info('âœ… Reference die-count dialog already pending and visible, skipping duplicate show_ref_dialog_die_count')
-                        return
-                except Exception:
-                    try:
-                        self._pending_ref_dialog = None
-                    except Exception:
-                        pass
+            if getattr(self, '_pending_ref_dialog', None) is not None:
+                logging.info('✅ Reference dialog already pending, skipping duplicate show_ref_dialog_die_count')
+                return
             
             # Clear any previous references to force fresh drawing
             self._saved_ref_box1 = None
             self._saved_ref_box2 = None
             self._saved_ref_box3 = None
-            self._alignment_box = None
-            self._alignment_box_draw_mode = False
-            self._die_count_greyscale_results = {}
-            self._last_displayed_box_states = {}
-            self._displayed_box_states_for_cmap.clear()
-            self._accumulated_insp_marks.clear()
-            self._displayed_boxes_for_cmap = set()
-            self._proj_pairs_cache = []
-            self._roi_box = None
-            self._roi_draw_mode = False
-            self.ref_edit_mode = False
-            self._ref_dialog_shown = False
-            self._idc_use_generated_cmap_for_live_overlay = False
-            if getattr(self, 'detector', None) is not None:
-                try:
-                    self.detector.clear_reference()
-                except Exception:
-                    logging.debug('Could not clear previous detector reference before Track In redraw', exc_info=True)
-            self._set_idc_confirm_button_ready(False)
             
             self.ref_draw_mode = True
             self.ref_draw_target = 1
@@ -15706,9 +12346,9 @@ class MainWindow(QtWidgets.QWidget):
             
             dialog.finished.connect(cleanup)
             dialog.show()
-            logging.info('ðŸ“‹ Die Count mode reference dialog shown for INKDOT_DISTANCE')
+            logging.info('📋 Die Count mode reference dialog shown for INKDOT_DISTANCE')
         except Exception as e:
-            logging.error(f'âŒ Failed to show Die Count reference dialog: {e}')
+            logging.error(f'❌ Failed to show Die Count reference dialog: {e}')
 
     @QtCore.pyqtSlot(str)
     def show_idc_cmap_ready_dialog(self, message: str):
@@ -15716,94 +12356,7 @@ class MainWindow(QtWidgets.QWidget):
         try:
             QtWidgets.QMessageBox.information(self, "IDC cmap generated", message, QtWidgets.QMessageBox.Ok)
         except Exception as e:
-            logging.error(f'âŒ Failed to show IDC cmap ready dialog: {e}')
-
-    def _prompt_split_wafer_dialog(self, wafer_ids, good_die_count):
-        """Disabled: no split-wafer confirmation popup is shown anymore."""
-        return ''
-
-    @QtCore.pyqtSlot()
-    def _show_split_wafer_prompt_dialog(self):
-        """UI-thread wrapper used by END_LOT to ask which wafers should be excluded from the API payload."""
-        prompt_state = getattr(self, '_split_wafer_prompt_state', None)
-        if prompt_state is None:
-            return
-
-        try:
-            self.hide_end_lot_loading()
-        except Exception:
-            pass
-
-        wafer_ids = getattr(self, '_split_wafer_prompt_wafer_ids', [])
-        good_die_count = getattr(self, '_split_wafer_prompt_good_die_count', [])
-        prompt_state['value'] = self._prompt_split_wafer_dialog(wafer_ids, good_die_count)
-
-    @QtCore.pyqtSlot()
-    def _on_track_in_clicked(self):
-        """Start a new Die Count control-map entry only when the operator requests it."""
-        if getattr(self, '_current_inspection_mode', None) != 'Die Count':
-            return
-        logging.info('Track In clicked: requesting a new control map from the operator')
-        self.prompt_for_control_map_name()
-
-    def _clear_track_in_display(self, control_map_name: str):
-        """Clear stale on-screen tracking data without deleting saved lot artifacts."""
-        try:
-            self.clear_thumbnails_for_end_lot()
-            self.info_control_map_lbl.setText(f'ControlMap: {control_map_name}')
-            self.info_device_lbl.setText('Device: -')
-            self.info_lot_lbl.setText('Lot: -')
-            self.info_wafer_lbl.setText('Wafer: -')
-
-            # Reset only the in-memory display summary; saved reports and images stay intact.
-            self._wafer_result_summary = {}
-            self._wafer_result_history = []
-            self._wafer_generation_status = {}
-            self._last_lot_json_status = None
-
-            # Hide old lot counts until the next wafer starts under this track-in.
-            self._wafer_results_hidden_by_ctrlmap = True
-            if getattr(self, 'wafer_results_list', None) is not None:
-                self.wafer_results_list.clear()
-                self.wafer_results_list.setVisible(False)
-            if getattr(self, 'wafer_results_dialog', None) is not None:
-                self.wafer_results_dialog.hide()
-            logging.info('Track In display reset: cleared status labels and collected-image thumbnails')
-        except Exception:
-            logging.exception('Failed to clear previous Track In display')
-
-    def _show_reference_drawing_warning(self):
-        """Show a red blinking reminder before the operator draws reference boxes."""
-        message = (
-            'Before drawing the reference, ensure the dies to be scanned fit within the frame '
-            'while minimizing the visibility of unscanned dies'
-        )
-        box = QtWidgets.QMessageBox(self)
-        box.setWindowTitle('Warning')
-        box.setIcon(QtWidgets.QMessageBox.Warning)
-        box.setText(message)
-        box.setStandardButtons(QtWidgets.QMessageBox.Ok)
-
-        message_label = box.findChild(QtWidgets.QLabel, 'qt_msgbox_label')
-        blink_timer = QtCore.QTimer(box)
-        if message_label is not None:
-            message_label.setStyleSheet('color: #ff0000; font-weight: bold;')
-            blink_state = {'red': True}
-
-            def blink_message_text():
-                blink_state['red'] = not blink_state['red']
-                color = '#ff0000' if blink_state['red'] else '#8b0000'
-                message_label.setStyleSheet(f'color: {color}; font-weight: bold;')
-
-            blink_timer.timeout.connect(blink_message_text)
-            blink_timer.start(500)
-
-        try:
-            box.exec_()
-        finally:
-            blink_timer.stop()
-            if message_label is not None:
-                message_label.setStyleSheet('color: #ff0000; font-weight: bold;')
+            logging.error(f'❌ Failed to show IDC cmap ready dialog: {e}')
 
     @QtCore.pyqtSlot()
     def prompt_for_control_map_name(self):
@@ -15811,6 +12364,17 @@ class MainWindow(QtWidgets.QWidget):
         After successful entry in IDC mode, immediately prompt to draw 3 reference boxes.
         OK button only enabled when input starts with 'FET_' prefix."""
         try:
+            # Require an initial confirmation OK before showing the input dialog
+            try:
+                QtWidgets.QMessageBox.information(
+                    self,
+                    "IDC Setup",
+                    "Die Count mode requires a Control Map.\nPress OK to enter the Control Map name.",
+                    QtWidgets.QMessageBox.Ok,
+                )
+            except Exception:
+                pass
+
             # Show custom input dialog with validation and a grey '_IDC' suffix indicator
             while True:
                 class ControlMapDialog(QtWidgets.QDialog):
@@ -15869,7 +12433,7 @@ class MainWindow(QtWidgets.QWidget):
                 result = dlg.exec_()
 
                 if result != QtWidgets.QDialog.Accepted:
-                    logging.info('âš ï¸ Operator cancelled control map input')
+                    logging.info('⚠️ Operator cancelled control map input')
                     break
 
                 text = str(dlg.text_input.text() or '').strip()
@@ -15891,20 +12455,9 @@ class MainWindow(QtWidgets.QWidget):
 
                 # store and update UI label; ensure _IDC suffix present and uppercase
                 base = text.strip().upper()
-                if base == 'FET_BB83_AZ':
-                    base = 'FET_BB83'
                 if not base.endswith('_IDC'):
                     base = f"{base}_IDC"
                 self._wafer_control_map_name = base
-                self._clear_track_in_display(base)
-                self._idc_cmap_generated_path = None
-                self._idc_cmap_source_path = None
-                self._idc_cmap_ready_to_generate = False
-                self._idc_cmap_confirmed = False
-                try:
-                    self._set_idc_confirm_button_ready(False)
-                except Exception:
-                    pass
                 try:
                     self.info_control_map_lbl.setText(f"ControlMap: {self._wafer_control_map_name}")
                 except Exception:
@@ -15917,25 +12470,11 @@ class MainWindow(QtWidgets.QWidget):
                         )
                     except Exception:
                         pass
-                logging.info(f"ðŸ“‹ Control map set by operator: {self._wafer_control_map_name}")
-                self._show_reference_drawing_warning()
-                # Hide wafer results immediately after operator confirms control map
-                try:
-                    self._wafer_results_hidden_by_ctrlmap = True
-                    if getattr(self, 'wafer_results_dialog', None):
-                        try:
-                            self.wafer_results_dialog.hide()
-                        except Exception:
-                            try:
-                                QtCore.QMetaObject.invokeMethod(self.wafer_results_dialog, 'hide', QtCore.Qt.QueuedConnection)
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
-
-                # âœ… NEW: For IDC mode, immediately show reference drawing dialog after control map name is entered
+                logging.info(f"📋 Control map set by operator: {self._wafer_control_map_name}")
+                
+                # ✅ NEW: For IDC mode, immediately show reference drawing dialog after control map name is entered
                 if getattr(self, '_current_inspection_mode', None) == 'Die Count':
-                    logging.info("ðŸ“‹ IDC mode: Immediately prompting to draw 3 reference boxes...")
+                    logging.info("📋 IDC mode: Immediately prompting to draw 3 reference boxes...")
                     try:
                         QtCore.QTimer.singleShot(100, self.show_ref_dialog_die_count)
                     except Exception:
@@ -15992,7 +12531,7 @@ class MainWindow(QtWidgets.QWidget):
             self._lot_handler = None
             self._lot_handler_path = None
             self._current_lot_tuple = (control_map_name, device_name, lot_name)
-            logging.info("âœ… Using shared daily log file for lot events")
+            logging.info("✅ Using shared daily log file for lot events")
 
             server_cfg = getattr(self, 'config', config).get('network', {})
             server_host = server_cfg.get('host', '127.0.0.1')
@@ -16027,7 +12566,7 @@ class MainWindow(QtWidgets.QWidget):
                 else:
                     logging.info(f"[EXTERNAL_CONNECTION] NO | Network server disabled in config")
         except Exception as e:
-            logging.error(f"âš ï¸ Failed to setup lot.log handler: {e}")
+            logging.error(f"⚠️ Failed to setup lot.log handler: {e}")
 
     @QtCore.pyqtSlot()
     def _auto_initialize_wafer_session(self):
@@ -16043,14 +12582,14 @@ class MainWindow(QtWidgets.QWidget):
         """
         try:
             if not self._wafer_session_ready or not self._wafer_control_map_name or not self._wafer_device_name or not self._wafer_lot_name or not self._wafer_id:
-                logging.warning("âš ï¸ Wafer session not ready - missing required fields")
+                logging.warning("⚠️ Wafer session not ready - missing required fields")
                 return False
             
             # Check if this is a new wafer session (different from previous)
             is_new_wafer = self._wafer_id != self._prev_wafer_id
             
             if is_new_wafer:
-                logging.info(f"ðŸ†• New wafer session starting: {self._wafer_id}")
+                logging.info(f"🆕 New wafer session starting: {self._wafer_id}")
                 
                 # If previous session had a handler, clean it up
                 if hasattr(self, '_session_handler') and self._session_handler:
@@ -16058,9 +12597,9 @@ class MainWindow(QtWidgets.QWidget):
                         logging.getLogger().removeHandler(self._session_handler)
                         self._session_handler.close()
                         self._session_handler = None
-                        logging.info("âœ… Previous session handler cleaned up")
+                        logging.info("✅ Previous session handler cleaned up")
                     except Exception as e:
-                        logging.warning(f"âš ï¸ Failed to cleanup previous session handler: {e}")
+                        logging.warning(f"⚠️ Failed to cleanup previous session handler: {e}")
             
             # Offload folder creation and log handler setup to a background thread
             def _init_worker():
@@ -16069,7 +12608,7 @@ class MainWindow(QtWidgets.QWidget):
                     control_map_for_folder = self._wafer_control_map_name
                     if control_map_for_folder.startswith("FET_"):
                         control_map_for_folder = control_map_for_folder[4:]
-                        logging.debug(f"ðŸ“ Folder: {control_map_for_folder} (removed FET_ prefix)")
+                        logging.debug(f"📁 Folder: {control_map_for_folder} (removed FET_ prefix)")
 
                     base_folder = RESOLVED["tink_dir"]
                     control_map_folder = os.path.join(base_folder, control_map_for_folder)
@@ -16089,30 +12628,6 @@ class MainWindow(QtWidgets.QWidget):
                     else:
                         current_start_wafer_count = 0
 
-                    # If operator hid wafer results via control map entry, re-show on second START_WAFER
-                    try:
-                        if getattr(self, '_wafer_results_hidden_by_ctrlmap', False) and lot_key:
-                            if int(self._start_wafer_count_by_lot.get(lot_key, 0)) >= 2:
-                                # Re-show wafer results in UI thread
-                                try:
-                                    self._wafer_results_hidden_by_ctrlmap = False
-                                    if getattr(self, 'wafer_results_dialog', None):
-                                        try:
-                                            QtCore.QMetaObject.invokeMethod(self.wafer_results_dialog, 'show', QtCore.Qt.QueuedConnection)
-                                        except Exception:
-                                            try:
-                                                self.wafer_results_dialog.show()
-                                            except Exception:
-                                                pass
-                                except Exception:
-                                    pass
-                    except Exception:
-                        pass
-
-                    # Previous-wafer flush is triggered at the next START_WAFER or END_LOT,
-                    # not here. This method initializes the new wafer session without exporting
-                    # reports for the current wafer or for a same-wafer repeat.
-
                     # If lot folder already exists, preserve previous wafer image data by default.
                     # Only clear the existing lot folder when an explicit recreate request is set.
                     # This prevents loss of prior wafer images under the same lot.
@@ -16126,22 +12641,22 @@ class MainWindow(QtWidgets.QWidget):
                             if recreate_requested and (self._wafer_lot_name and self._wafer_lot_name == prev_lot):
                                 import shutil
                                 shutil.rmtree(lot_folder)
-                                logging.info(f"ðŸ—‘ï¸ Cleared existing lot folder on explicit recreate request: {lot_folder}")
+                                logging.info(f"🗑️ Cleared existing lot folder on explicit recreate request: {lot_folder}")
                                 # reset the flag after action
                                 try:
                                     self._recreate_lot_requested = False
                                 except Exception:
                                     pass
                             else:
-                                logging.info(f"â„¹ï¸ Preserving existing lot folder (not recreating): {lot_folder}")
+                                logging.info(f"ℹ️ Preserving existing lot folder (not recreating): {lot_folder}")
                         except Exception as e:
-                            logging.warning(f"âš ï¸ Failed to evaluate/clear lot folder: {e}")
+                            logging.warning(f"⚠️ Failed to evaluate/clear lot folder: {e}")
 
                     try:
                         os.makedirs(wafer_folder, exist_ok=True)
-                        logging.debug(f"âœ… Created wafer folder: {wafer_folder}")
+                        logging.debug(f"✅ Created wafer folder: {wafer_folder}")
                     except Exception as e:
-                        logging.error(f"âŒ Failed to create wafer folder: {e}")
+                        logging.error(f"❌ Failed to create wafer folder: {e}")
                         return
 
                     # Create different folder structures based on inspection mode
@@ -16150,13 +12665,13 @@ class MainWindow(QtWidgets.QWidget):
                         try:
                             images_folder = os.path.join(wafer_folder, "images")
                             os.makedirs(images_folder, exist_ok=True)
-                            logging.debug(f"âœ… IDC mode images folder created: {images_folder}")
+                            logging.debug(f"✅ IDC mode images folder created: {images_folder}")
                             try:
                                 self.collect_folder = images_folder
                             except Exception:
                                 pass
                         except Exception as e:
-                            logging.error(f"âš ï¸ IDC mode folder setup failed: {e}")
+                            logging.error(f"⚠️ IDC mode folder setup failed: {e}")
                     else:
                         # IDI Mode: Create active_die and non_active_die folders
                         try:
@@ -16164,15 +12679,15 @@ class MainWindow(QtWidgets.QWidget):
                             non_active_die_folder = os.path.join(wafer_folder, "non_active_die")
                             os.makedirs(active_die_folder, exist_ok=True)
                             os.makedirs(non_active_die_folder, exist_ok=True)
-                            logging.debug(f"âœ… Created active_die folder (IDI mode): {active_die_folder}")
-                            logging.debug(f"âœ… Created non_active_die folder (IDI mode): {non_active_die_folder}")
+                            logging.debug(f"✅ Created active_die folder (IDI mode): {active_die_folder}")
+                            logging.debug(f"✅ Created non_active_die folder (IDI mode): {non_active_die_folder}")
                             # Set collect_folder to wafer_folder for IDI (will use subfolders based on INSP_TEST/SKIP)
                             try:
                                 self.collect_folder = wafer_folder
                             except Exception:
                                 pass
                         except Exception as e:
-                            logging.error(f"âš ï¸ Failed to create IDI mode folders: {e}")
+                            logging.error(f"⚠️ Failed to create IDI mode folders: {e}")
 
                     # Daily log file already handles wafer session events.
                     try:
@@ -16181,9 +12696,9 @@ class MainWindow(QtWidgets.QWidget):
                         os.makedirs(logs_dir, exist_ok=True)
                         log_date = datetime.now().strftime("%Y%m%d")
                         daily_log_path = os.path.join(logs_dir, f"{log_date}.log")
-                        logging.debug(f"âœ… Shared daily log file ensured at: {daily_log_path}")
+                        logging.debug(f"✅ Shared daily log file ensured at: {daily_log_path}")
                     except Exception as e:
-                        logging.error(f"âŒ Failed to ensure daily log file: {e}")
+                        logging.error(f"❌ Failed to ensure daily log file: {e}")
                         # don't return; just continue
 
                     # Update session_info and UI labels via queued calls
@@ -16210,7 +12725,7 @@ class MainWindow(QtWidgets.QWidget):
                         pass
 
                 except Exception as e:
-                    logging.exception(f"âŒ Wafer init worker failed: {e}")
+                    logging.exception(f"❌ Wafer init worker failed: {e}")
 
             # Start worker thread and return immediately to avoid blocking UI
             try:
@@ -16222,7 +12737,7 @@ class MainWindow(QtWidgets.QWidget):
             return True
         
         except Exception as e:
-            logging.exception(f"âŒ Failed to auto-initialize wafer session: {e}")
+            logging.exception(f"❌ Failed to auto-initialize wafer session: {e}")
             return False
 
     def _on_snap_now(self):
@@ -16268,16 +12783,16 @@ class MainWindow(QtWidgets.QWidget):
 
     def _save_start_wafer_snapshot(self, wafer_folder: str):
         if not wafer_folder:
-            logging.warning("âš ï¸ START_WAFER snapshot: wafer folder not specified")
+            logging.warning("⚠️ START_WAFER snapshot: wafer folder not specified")
             return None
 
         if not getattr(self, 'camera', None):
-            logging.warning("âš ï¸ START_WAFER snapshot: camera not available")
+            logging.warning("⚠️ START_WAFER snapshot: camera not available")
             return None
 
         frame = self.camera.get_frame()
         if frame is None:
-            logging.warning("âš ï¸ START_WAFER snapshot: no camera frame available")
+            logging.warning("⚠️ START_WAFER snapshot: no camera frame available")
             return None
 
         try:
@@ -16288,17 +12803,17 @@ class MainWindow(QtWidgets.QWidget):
             if ref1_for_visual is not None:
                 self._draw_ref1_box(snap, ref1_for_visual)
             
-            # Save START_WAFER snapshot into the wafer reference drawing folder.
-            ref_root = os.path.join(wafer_folder, "Reference Drawing")
-            os.makedirs(ref_root, exist_ok=True)
+            # Save START_WAFER snapshot into the wafer images folder (consistent for IDC)
+            images_root = os.path.join(wafer_folder, "images")
+            os.makedirs(images_root, exist_ok=True)
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            save_path = os.path.join(ref_root, f"START_WAFER_{self._wafer_id}_{timestamp}.jpg")
+            save_path = os.path.join(images_root, f"START_WAFER_{self._wafer_id}_{timestamp}.jpg")
             if cv2.imwrite(save_path, snap):
-                logging.info(f"âœ… START_WAFER snapshot saved to: {save_path}")
+                logging.info(f"✅ START_WAFER snapshot saved to: {save_path}")
                 return save_path
-            logging.warning("âš ï¸ Failed to write START_WAFER snapshot image")
+            logging.warning("⚠️ Failed to write START_WAFER snapshot image")
         except Exception as e:
-            logging.exception(f"âŒ Failed to save START_WAFER snapshot: {e}")
+            logging.exception(f"❌ Failed to save START_WAFER snapshot: {e}")
         return None
 
     def _get_wafer_folder_path(self) -> str | None:
@@ -16332,7 +12847,7 @@ class MainWindow(QtWidgets.QWidget):
 
         wafer_folder = self._get_wafer_folder_path()
         if not wafer_folder:
-            logging.warning("âš ï¸ START_WAFER snapshot pending but wafer folder path unavailable")
+            logging.warning("⚠️ START_WAFER snapshot pending but wafer folder path unavailable")
             self._pending_start_wafer_snapshot = False
             return None
 
@@ -16400,7 +12915,7 @@ class MainWindow(QtWidgets.QWidget):
 
         # If in Die Count mode, unload any existing model and skip actual loading
         if self._current_inspection_mode == "Die Count":
-            logging.info("ðŸ“‹ Die Count mode: unloading existing model and skipping load")
+            logging.info("📋 Die Count mode: unloading existing model and skipping load")
             try:
                 self._destroy_worker()
             except Exception:
@@ -16438,11 +12953,11 @@ class MainWindow(QtWidgets.QWidget):
             self.can_detect = False
             
             # Update model status label
-            self.model_status_lbl.setText("Model: Loaded âœ…")
+            self.model_status_lbl.setText("Model: Loaded ✅")
             
             # Skip detailed GPU monitoring updates when loading from background thread
             # to avoid Qt threading issues. These can be updated on next frame.
-            logging.info(f"âœ… Model loaded successfully on {actual_device.upper()}")
+            logging.info(f"✅ Model loaded successfully on {actual_device.upper()}")
             
             self._create_worker()
 
@@ -16459,7 +12974,7 @@ class MainWindow(QtWidgets.QWidget):
 
     def _unload_model(self):
         if self._current_inspection_mode == "Die Count":
-            logging.info("ðŸ“‹ Die Count mode: unloading model and disabling detection")
+            logging.info("📋 Die Count mode: unloading model and disabling detection")
             try:
                 self._destroy_worker()
             except Exception:
@@ -16496,7 +13011,7 @@ class MainWindow(QtWidgets.QWidget):
         
         self._destroy_worker()
         self.detector = None
-        self.model_status_lbl.setText("Model: Unloaded âŒ")
+        self.model_status_lbl.setText("Model: Unloaded ❌")
         self.device_status_lbl.setText("Status: Not Loaded")
         self.device_type_lbl.setText("Device: -")
         self.gpu_model_lbl.setText("GPU Model: -")
@@ -16582,15 +13097,6 @@ class MainWindow(QtWidgets.QWidget):
 
     def closeEvent(self, event):
         """Clean up resources when window closes."""
-        if getattr(self, '_end_lot_counting_active', False) or (getattr(self, '_wafer_generation_status', {}) or {}):
-            event.ignore()
-            QtWidgets.QMessageBox.information(
-                self,
-                'Counting in progress',
-                'Wafer counting is still in progress. Please keep the application open until the count is complete.'
-            )
-            return
-
         # Remove detection_state handler
         if hasattr(self, '_detection_handler'):
             try:
@@ -16611,19 +13117,19 @@ class MainWindow(QtWidgets.QWidget):
 if __name__ == "__main__":
 
     # Log startup info (only when running as main, not on import)
-    logger.info(f"ðŸš€ ============================================ APPLICATION LAUNCHED ============================================")
-    logger.info(f"ðŸ†” Application started for {TINK_ID}")
-    logger.info(f"ðŸ“‹ Using config: {CONFIG_FILE}")
+    logger.info(f"🚀 ============================================ APPLICATION LAUNCHED ============================================")
+    logger.info(f"🆔 Application started for {TINK_ID}")
+    logger.info(f"📋 Using config: {CONFIG_FILE}")
     try:
-        logger.info(f"ðŸ“ Data dir (tink_dir): {globals().get('DATA_TINK_ID', DATA_TINK_DIR)}")
+        logger.info(f"📁 Data dir (tink_dir): {globals().get('DATA_TINK_ID', DATA_TINK_DIR)}")
     except Exception:
-        logger.info("ðŸ“ Data dir (tink_dir): <unknown>")
+        logger.info("📁 Data dir (tink_dir): <unknown>")
     current_mode = str(config.get('current_inspection_mode', 'IDI') or 'IDI').strip()
-    logger.info(f"ðŸ”€ Startup inspection mode: {current_mode}")
-    logger.info(f"ðŸ“ Log root directory: {LOG_DIR}")
-    logger.debug(f"ðŸ“‚ LOG_DIR set to: {LOG_DIR}")
-    logger.info(f"ðŸ“· Camera diagnostics enabled - check logs for frame capture status")
-    logger.info(f"â° Startup timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}")
+    logger.info(f"🔀 Startup inspection mode: {current_mode}")
+    logger.info(f"📝 Log root directory: {LOG_DIR}")
+    logger.debug(f"📂 LOG_DIR set to: {LOG_DIR}")
+    logger.info(f"📷 Camera diagnostics enabled - check logs for frame capture status")
+    logger.info(f"⏰ Startup timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}")
 
     # Start the runtime keyboard/mapper listeners when running as the app
     if keyboard is not None:
@@ -16653,42 +13159,11 @@ if __name__ == "__main__":
 
     app = QtWidgets.QApplication(sys.argv)
     try:
-        # Prefer Designer.ico for taskbar display when running uncompiled
-        designer_ico = os.path.join(os.path.dirname(__file__), 'image', 'Designer.ico')
-        idc_ico = os.path.join(os.path.dirname(__file__), 'image', 'IDC.ico')
-        # Set AppUserModelID so Windows uses our app identity (helps taskbar icon selection)
-        try:
-            app_id = 'com.syad.idc.detection'
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
-            logger.info(f"Set AppUserModelID: {app_id}")
-        except Exception:
-            pass
-
-        if os.path.exists(designer_ico):
-            app.setWindowIcon(QtGui.QIcon(designer_ico))
-            logger.info(f"Using app icon (designer ico): {designer_ico}")
-            print(f"APP ICON USED: {designer_ico}")
-            icon_path = designer_ico
-        elif os.path.exists(idc_ico):
-            app.setWindowIcon(QtGui.QIcon(idc_ico))
-            logger.info(f"Using app icon (idc ico): {idc_ico}")
-            print(f"APP ICON USED: {idc_ico}")
-            icon_path = idc_ico
-        else:
-            # fallback to Designer.png if nothing else
-            png_fallback = os.path.join(os.path.dirname(__file__), 'image', 'Designer.png')
-            if os.path.exists(png_fallback):
-                app.setWindowIcon(QtGui.QIcon(png_fallback))
-                logger.info(f"Using app icon (png fallback): {png_fallback}")
-                print(f"APP ICON USED: {png_fallback}")
-                icon_path = png_fallback
-            else:
-                logger.info("No project icon found; using default app icon")
-                print("APP ICON USED: <default>")
-                icon_path = None
-    except Exception as e:
-        logger.warning(f"Failed to set app icon: {e}")
-        print(f"APP ICON SET FAILED: {e}")
+        icon_path = os.path.join(os.path.dirname(__file__), 'image', 'Designer.png')
+        if os.path.exists(icon_path):
+            app.setWindowIcon(QtGui.QIcon(icon_path))
+    except Exception:
+        pass
     try:
         from PyQt5 import QtGui
         font = QtGui.QFont("Segoe UI", 10)
@@ -16705,18 +13180,6 @@ if __name__ == "__main__":
         splash = None
 
     w = MainWindow(splash=splash)
-    # Ensure main window also uses the project icon (helps some Windows cases)
-    try:
-        if 'icon_path' in globals() and os.path.exists(icon_path):
-            w.setWindowIcon(QtGui.QIcon(icon_path))
-            logger.info(f"Set main window icon to: {icon_path}")
-            print(f"MAIN WINDOW ICON SET: {icon_path}")
-        else:
-            logger.info("No project icon found for main window; using defaults")
-            print("MAIN WINDOW ICON SET: <default>")
-    except Exception as e:
-        logger.warning(f"Failed to set main window icon: {e}")
-        print(f"MAIN WINDOW ICON FAILED: {e}")
     w.show()
     try:
         exit_code = app.exec_()

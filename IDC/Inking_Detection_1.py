@@ -430,11 +430,11 @@ class CMAPCanvas(QtWidgets.QWidget):
         (indicating they should be hidden on video display)
         """
         if row < 0 or col < 0 or row >= len(self.grid_data):
-            return 'unknown'  # Out of bounds
+            return 'unknown'
         
         row_data = self.grid_data[row]
         if col >= len(row_data):
-            return 'unknown'  # Out of bounds
+            return 'unknown'
         
         is_tested = (col, row) in self.tested_positions
         char = row_data[col].upper()
@@ -625,9 +625,11 @@ class CMAPCanvas(QtWidgets.QWidget):
         label_font.setPointSize(8)
         label_font.setBold(True)
         painter.setFont(label_font)
+        painter.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0), 1))  # Black text for labels
         
         for row_idx, row_text in enumerate(self.grid_data):
             for col_idx, char in enumerate(row_text):
+                x = offset_x + col_idx * self.cell_size
                 y = offset_y + row_idx * self.cell_size
                 
                 rect = QtCore.QRect(int(x), int(y), self.cell_size, self.cell_size)
@@ -1227,8 +1229,8 @@ def _default_config_for(tink_id: str) -> dict:
         },
         # Control map source/output settings for IDC cmap regeneration
         "control_map": {
-            "ori_cmap": r"\\myse01ws2016\Setup_CM",
-            "new_cmap": r"\\myse01ws2016\Setup_CM"
+            "ori_cmap": r"C:\\Syad\\Setup__CM",
+            "new_cmap": r"C:\\Users\\zbtc3y\\OneDrive - onsemi\\Desktop\\Generated_Setup__CM"
         },
         "logging": {"level": "INFO"},
         "camera_by_mode": {
@@ -1666,7 +1668,7 @@ def _is_app_or_mapper(fg_title: str) -> bool:
     if not fg_title:
         return False
     s = str(fg_title).strip()
-    if "Inking_Detection_System_" in s or "Die_Count_System_" in s:
+    if f"Inking_Detection_System_{TINK_ID}" in s:
         return True
     if "Live Stream Fullscreen" in s:
         return True
@@ -4125,7 +4127,6 @@ class ConnectionServer:
                     # Wait for all three IDC refs to be drawn (with timeout for safety)
                     timeout_sec = 30
                     start_wait = time.time()
-                    all_refs_drawn = False
                     while True:
                         all_refs_drawn = (
                             getattr(self.main_window, '_saved_ref_box1', None) is not None and
@@ -4140,43 +4141,12 @@ class ConnectionServer:
                             break
                         elapsed = time.time() - start_wait
                         if elapsed > timeout_sec:
-                            logging.warning(
-                                "⚠️ INKDOT_DISTANCE timeout waiting for 3 refs (waited %.1fs) - aborting command and requesting redraw",
-                                elapsed,
-                            )
+                            logging.warning(f"⚠️ INKDOT_DISTANCE timeout waiting for 3 refs (waited {elapsed:.1f}s) - proceeding anyway")
                             break
                         time.sleep(0.1)
 
-                    if not all_refs_drawn:
-                        try:
-                            parsed = self._parse_command(command)
-                            if self.main_window:
-                                try:
-                                    self.main_window._selected_inkdot_result = None
-                                except Exception:
-                                    pass
-                                try:
-                                    self.main_window._pending_force_pass_inkdot_distance = False
-                                except Exception:
-                                    pass
-                                try:
-                                    QtCore.QMetaObject.invokeMethod(
-                                        self.main_window,
-                                        'show_ref_dialog',
-                                        QtCore.Qt.QueuedConnection
-                                    )
-                                except Exception:
-                                    logging.exception('Failed to request ref redraw after INKDOT_DISTANCE timeout')
-                            response = self._build_response(parsed, 'INKDOT_DISTANCE', ecd=1)
-                            logging.error(f"❌ INKDOT_DISTANCE aborted: missing 3 IDC refs after {timeout_sec}s wait. Response={response}")
-                            return response
-                        except Exception:
-                            logging.exception('Error while aborting INKDOT_DISTANCE after missing refs timeout')
-                            parsed = self._parse_command(command)
-                            return self._build_response(parsed, 'INKDOT_DISTANCE', ecd=1)
-
                     # Show confirmation dialog after refs are drawn, before allowing INKDOT_DISTANCE to proceed
-                    if self.main_window:
+                    if all_refs_drawn and self.main_window:
                         # Ensure we have a control map name set; if not, ask operator now
                         cm_name = getattr(self.main_window, '_wafer_control_map_name', None) or getattr(self, '_current_control_map_name', None)
                         if not cm_name:
@@ -6530,16 +6500,16 @@ class MainWindow(QtWidgets.QWidget):
             logging.exception(f"END_LOT thumbnail clear failed: {e}")
 
     @QtCore.pyqtSlot(str)
-    def show_end_lot_loading(self, message: str = "Generating lot summary..."):
+    def show_end_lot_loading(self, message: str = "Generating END_LOT reports..."):
         """Show/update a small loading dialog for END_LOT post-processing."""
         try:
             dlg = getattr(self, '_end_lot_loading_dialog', None)
             if dlg is None:
-                dlg = LoadingDialog(self, message or "Generating lot summary...")
+                dlg = LoadingDialog(self, message or "Generating END_LOT reports...")
                 dlg.setModal(False)
                 self._end_lot_loading_dialog = dlg
             else:
-                dlg.set_message(message or "Generating lot summary...")
+                dlg.set_message(message or "Generating END_LOT reports...")
 
             if not dlg.isVisible():
                 dlg.show()
@@ -6557,7 +6527,7 @@ class MainWindow(QtWidgets.QWidget):
             if dlg is None:
                 self.show_end_lot_loading(message)
                 return
-            dlg.set_message(message or "Generating lot summary...")
+            dlg.set_message(message or "Generating END_LOT reports...")
             QtWidgets.QApplication.processEvents()
         except Exception:
             logging.debug("Failed to update END_LOT loading dialog", exc_info=True)
@@ -7252,7 +7222,7 @@ class MainWindow(QtWidgets.QWidget):
                     QtWidgets.QMessageBox.information(
                         self,
                         'IDC cmap generated',
-                        'New cmap.xml created successfully.\n\nPress OK to continue.',
+                        f'New cmap.xml created successfully.\n\nPath: {generated_path}\n\nPress OK to continue.',
                         QtWidgets.QMessageBox.Ok,
                     )
                 except Exception as e:
@@ -7308,14 +7278,8 @@ class MainWindow(QtWidgets.QWidget):
 
             input_root = r"\\myse01ws2016\Setup_CM"
             output_root = r"\\myse01ws2016\IDC_CM"
-            # Use base control map name (strip visual _IDC) when reading from Setup_CM
-            cm = str(control_map_name).strip()
-            if cm.upper().endswith('_IDC'):
-                cm_lookup = cm[:-4]
-            else:
-                cm_lookup = cm
-            input_path = os.path.join(input_root, cm_lookup, 'cmap.xml')
-            out_dir = os.path.join(output_root, f"{cm_lookup}_IDC")
+            input_path = os.path.join(input_root, control_map_name, 'cmap.xml')
+            out_dir = os.path.join(output_root, f"{control_map_name}_IDC")
             output_path = os.path.join(out_dir, 'cmap.xml')
             os.makedirs(out_dir, exist_ok=True)
             self._idc_cmap_source_path = input_path
@@ -7798,12 +7762,7 @@ class MainWindow(QtWidgets.QWidget):
         try:
             if not control_map_name:
                 return []
-            cm = str(control_map_name).strip()
-            if cm.upper().endswith('_IDC'):
-                cm_lookup = cm[:-4]
-            else:
-                cm_lookup = cm
-            original_cmap_path = os.path.join(r"\\myse01ws2016\Setup_CM", cm_lookup, 'cmap.xml')
+            original_cmap_path = os.path.join(r"\\myse01ws2016\Setup_CM", control_map_name, 'cmap.xml')
             if not os.path.exists(original_cmap_path):
                 logging.debug(f"Original CMAP not found at: {original_cmap_path}")
                 return []
@@ -8138,7 +8097,7 @@ class MainWindow(QtWidgets.QWidget):
             # Draw visible ref-style rectangles for the Die Count grid.
             default_color = (255, 0, 0)      # blue for initial grid cells after the yellow ref is drawn
             pass_color = (0, 180, 0)         # green (BGR)
-            fail_color = (0, 0, 255)         # red (BGR)
+            fail_color = (255, 0, 0)         # blue (BGR) for failing boxes
             ignore_color = (255, 0, 0)       # blue (BGR) for ignored cells below the coverage min
             # Match the grid line thickness to the Ref1 box thickness.
             thickness = max(1, int(getattr(self, 'BOX_THICK', 1)))
@@ -8170,10 +8129,9 @@ class MainWindow(QtWidgets.QWidget):
                 if idx in greyscale_results:
                     cell_state, coverage = greyscale_results[idx]
                     if cell_state == 'missing':
-                        # Treat missing as IGNORE (blue)
-                        cell_color = ignore_color
+                        cell_color = fail_color
                         thickness_cell = thickness
-                        ignored_count += 1
+                        fail_count += 1
                     elif cell_state == 'pass':
                         cell_color = pass_color
                         thickness_cell = thickness
@@ -8321,12 +8279,7 @@ class MainWindow(QtWidgets.QWidget):
             return None
         try:
             ori_root = r"\\myse01ws2016\Setup_CM"
-            cm = str(control_map_name).strip()
-            if cm.upper().endswith('_IDC'):
-                cm_lookup = cm[:-4]
-            else:
-                cm_lookup = cm
-            input_path = os.path.join(ori_root, cm_lookup, 'cmap.xml')
+            input_path = os.path.join(ori_root, control_map_name, 'cmap.xml')
             return self._load_idc_cmap_matrix(input_path)
         except Exception:
             logging.exception('Failed to load original IDC cmap matrix')
@@ -8478,7 +8431,7 @@ class MainWindow(QtWidgets.QWidget):
             greyscale_results = getattr(self, '_die_count_greyscale_results', {})
 
             # Populate CMAP canvas greyscale values for all generated boxes so
-            # the CMAP visualization always shows range/coverage immediately.
+            # users always see range/intensity/coverage without needing INSP.
             try:
                 cols = len(set([bx for bx, _, _, _ in boxes])) if boxes else 0
                 if cols > 0:
@@ -8508,7 +8461,7 @@ class MainWindow(QtWidgets.QWidget):
             # Draw the generated boxes with greyscale analysis
             default_color = (255, 0, 0)      # Blue for boxes
             pass_color = (0, 180, 0)         # Green for passing boxes
-            fail_color = (255, 0, 0)         # Blue for failing boxes (was red)
+            fail_color = (0, 0, 255)         # Red for failing boxes
             ignore_color = (255, 0, 0)       # Blue for ignored boxes (coverage too low)
             highlight_color = (0, 255, 255)  # Yellow highlight for selected POS
             thickness = max(1, int(getattr(self, 'BOX_THICK', 1)))
@@ -8682,8 +8635,8 @@ class MainWindow(QtWidgets.QWidget):
                             pass
 
                         try:
-                            gen_w = int(cols)
-                            gen_h = int(rows)
+                            gen_w = max(1, int(cols) - 1)
+                            gen_h = max(1, int(rows) - 1)
                             x_count = None
                             try:
                                 with open(input_path, 'r', encoding='utf-8', errors='ignore') as f:
@@ -8821,7 +8774,9 @@ class MainWindow(QtWidgets.QWidget):
                             self._idc_cmap_generated_path = generated_path
                             self._idc_cmap_confirmed = False
                             message = (
-                                "New cmap.xml created successfully.\n\n"
+                                f"New cmap.xml created successfully.\n\n"
+                                f"From: {input_path}\n"
+                                f"To:   {generated_path}\n\n"
                                 f"WXH: {cols} x {rows}\n\n"
                                 "Press OK to continue."
                             )
@@ -8829,6 +8784,8 @@ class MainWindow(QtWidgets.QWidget):
                             generated_path = None
                             message = (
                                 "Failed to generate new cmap.xml.\n\n"
+                                f"Input: {input_path}\n"
+                                f"Output: {output_path}\n\n"
                                 f"WXH attempted: {cols} × {rows}\n"
                                 f"Error: {exc}\n\n"
                                 "Proceeding without generated cmap."
@@ -8931,12 +8888,7 @@ class MainWindow(QtWidgets.QWidget):
                     QtWidgets.QMessageBox.information(self, "No Control Map", "Control map name not set. Draw refs or set Control Map first.")
                     return
                 base = r"\\myse01ws2016\Setup_CM"
-                cm = str(control_map_name).strip()
-                if cm.upper().endswith('_IDC'):
-                    cm_lookup = cm[:-4]
-                else:
-                    cm_lookup = cm
-                cmap_path = os.path.join(base, f"{cm_lookup}_IDC", 'cmap.xml')
+                cmap_path = os.path.join(base, f"{control_map_name}_IDC", 'cmap.xml')
 
             if not os.path.exists(cmap_path):
                 QtWidgets.QMessageBox.information(self, "Not Found", f"cmap.xml not found:\n{cmap_path}")
@@ -8986,12 +8938,40 @@ class MainWindow(QtWidgets.QWidget):
             logging.exception(f"Failed to show IDC cmap rows: {e}")
 
     def _draw_die_count_totals_overlay(self, img, pass_count: int, fail_count: int, ignored_count: int = 0, pos_str: str = "", origin=(12, 50)):
-        """Hide the PASS/FAIL/IGN overlay from snapped images.
+        """Draw top-left ignored/pass/fail totals and inspection POS for Die Count grid evaluation."""
+        try:
+            if img is None:
+                return
 
-        The underlying Die Count pass/fail logic remains unchanged; this only removes
-        the visible text overlay from the displayed snapshot.
-        """
-        return
+            summary = f"PASS:{int(pass_count)} FAIL:{int(fail_count)} IGN:{int(ignored_count)}"
+            lines = [summary]
+
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            font_scale = 0.45
+            thickness = 1
+
+            text_sizes = [cv2.getTextSize(line, font, font_scale, thickness)[0] for line in lines]
+            max_w = max(w for w, _ in text_sizes)
+            line_h = max(h for _, h in text_sizes)
+            total_h = line_h * len(lines)
+
+            x0, y0 = origin
+            pad_x, pad_y = 6, 4
+            rect_x1 = max(0, x0 - 4)
+            rect_y1 = max(0, y0 - total_h - pad_y)
+            rect_x2 = rect_x1 + max_w + (pad_x * 2)
+            rect_y2 = rect_y1 + total_h + (pad_y * 2)
+
+            overlay = img.copy()
+            cv2.rectangle(overlay, (rect_x1, rect_y1), (rect_x2, rect_y2), (0, 0, 0), -1)
+            cv2.addWeighted(overlay, 0.35, img, 0.65, 0, img)
+
+            text_color = (0, 0, 255) if fail_count else (255, 255, 255)
+            for i, line in enumerate(lines):
+                line_y = rect_y1 + pad_y + ((i + 1) * line_h)
+                cv2.putText(img, line, (rect_x1 + pad_x, line_y), font, font_scale, text_color, thickness, cv2.LINE_AA)
+        except Exception:
+            logging.debug("Failed to draw die count totals overlay", exc_info=True)
 
     def _update_idc_die_count_label(self, cols=None, rows=None):
         if not hasattr(self, 'idc_die_count_lbl'):
@@ -9153,7 +9133,7 @@ class MainWindow(QtWidgets.QWidget):
         # override to red and draw the violation name at the top-left of Ref1.
         viol_set = {"small", "shape", "intersect", "missing"}
         if violation_type in viol_set:
-            color = (255, 0, 0)  # Blue in BGR (highlight violations as blue)
+            color = (0, 0, 255)  # Red in BGR
 
             # Build a compact top label that only contains the requested items
             # Format: small {size}, shape {accuracy%}, offset {accuracy%}, missing {grayscale%}
@@ -10409,8 +10389,8 @@ class MainWindow(QtWidgets.QWidget):
         if allow_grid_now:
             if is_die_count_mode and self._saved_ref_box1 is not None:
                 self._draw_die_count_grid(light_frame, draw_stats=True)
-        self._draw_handles_if_needed(light_frame)
-        
+            self._draw_handles_if_needed(light_frame)
+
         # Draw reference boxes AFTER grid so they stay on top and visible
         if self._saved_ref_box1 is not None:
             violation_type = 'missing' if self._ref_box_turn_red else None
