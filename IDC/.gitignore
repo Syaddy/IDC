@@ -1,0 +1,8 @@
+.venv/
+YOLO_auto/
+models/
+*.engine
+*.pt
+*.jpg
+*.png
+*.mp4

@@ -1,0 +1,3506 @@
+import sys
+import time
+import os
+import ctypes
+import cv2
+import torch
+import json
+import logging
+import re
+import threading
+import numpy as np
+import math
+from datetime import datetime  
+
+import ContinueHotKey
+import checkfront
+import utils
+import keyboard
+
+from PyQt5 import QtWidgets, QtCore, QtGui
+from PyQt5.QtCore import Qt
+from camera import CameraThread
+from detection import Detector
+
+UNC_ROOT = r"\\myse02nfcifs\ISMF_InkDot\Data"
+LOG_ROOT = r"\\myse02nfcifs\ISMF_InkDot\Log"
+
+def _get_app_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+def _to_tink_id(val: str) -> str:
+    if not val:
+        return ""
+    s = str(val).strip()
+
+    m_num = re.fullmatch(r"(\d{1,})", s)
+    if m_num:
+        return f"TINK{m_num.group(1)}".upper()
+
+    if s.upper().startswith("TINK"):
+        return s.upper()
+
+    s2 = re.sub(r"[^\w\.-]+", "_", s).strip("_")
+    return s2
+
+def detect_tink_id() -> str:
+    try:
+        cfg_path = os.path.join(_get_app_dir(), "config.json")
+        if os.path.exists(cfg_path):
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            cfg_tid = _to_tink_id(cfg.get("tink_id", ""))
+            if cfg_tid:
+                return cfg_tid
+    except Exception:
+        pass
+
+    argv = sys.argv[1:]
+    for flag in ("--tink", "-t"):
+        if flag in argv:
+            try:
+                idx = argv.index(flag)
+                candidate = argv[idx + 1] if idx + 1 < len(argv) else ""
+                tid = _to_tink_id(candidate)
+                if tid:
+                    return tid
+            except Exception:
+                pass
+
+    env_tid = _to_tink_id(os.environ.get("TINK_ID", ""))
+    if env_tid:
+        return env_tid
+
+    paths_to_scan = [__file__, os.getcwd()]
+    for p in paths_to_scan:
+        m = re.search(r"(TINK\d{1,})", p, re.IGNORECASE)
+        if m:
+            tid = m.group(1).upper()
+            return tid
+
+    return "TINK04"
+
+TINK_ID = detect_tink_id()
+
+APP_DIR = _get_app_dir()
+CONFIG_FILE = os.path.join(APP_DIR, "config.json")
+
+def _default_config_for(tink_id: str) -> dict:
+    logs_dir = os.path.join(LOG_ROOT, tink_id)
+    os.makedirs(logs_dir, exist_ok=True)
+    return {
+        "tink_id": tink_id,
+        "paths": {
+            "root_data_dir": UNC_ROOT,
+            "tink_dir": os.path.join(UNC_ROOT, "{tink_id}"),
+            "logs_dir": os.path.join(LOG_ROOT, "{tink_id}")
+        },
+        "logging": {
+            "level": "INFO"
+        },
+        "camera": {
+            "index": 0,
+            "width": 320,
+            "height": 180,
+            "fps": 0
+        },
+        "mapper": {
+            "title_re": r"Mapper.NET.*",
+            "dialog_re": r"Prober.*"
+        },
+        "ui": {
+            "continue_countdown_seconds": 2,
+            "fill_label": False
+        }
+    }
+
+
+def _deep_fill(dst: dict, src: dict) -> bool:
+    changed = False
+    for k, v in src.items():
+        if k not in dst:
+            dst[k] = v
+            changed = True
+        else:
+            if isinstance(v, dict) and isinstance(dst[k], dict):
+                changed |= _deep_fill(dst[k], v)
+    return changed
+
+def _expand_vars_and_user(path: str) -> str:
+    if not isinstance(path, str):
+        return path
+    try:
+        path = os.path.expandvars(os.path.expanduser(path))
+        path = os.path.normpath(path)
+    except Exception:
+        pass
+    return path
+
+def _apply_placeholders(s: str, placeholders: dict) -> str:
+    if not isinstance(s, str):
+        return s
+    try:
+        return s.format(**placeholders)
+    except Exception:
+        return s
+
+def _resolve_paths_from_config(cfg: dict, tink_id: str, app_dir: str) -> dict:
+    placeholders = {
+        "tink_id": tink_id,
+        "TINK_ID": tink_id,
+        "app_dir": app_dir,
+        "APP_DIR": app_dir,
+    }
+
+    paths = cfg.get("paths", {}) if isinstance(cfg.get("paths"), dict) else {}
+    root_data_dir_raw = paths.get("root_data_dir", UNC_ROOT)
+    tink_dir_raw = paths.get("tink_dir", os.path.join(root_data_dir_raw, "{tink_id}"))
+    logs_dir_raw = paths.get("logs_dir", os.path.join(LOG_ROOT, "{tink_id}"))
+
+    root_data_dir = _expand_vars_and_user(_apply_placeholders(root_data_dir_raw, placeholders))
+    placeholders.update({"root_data_dir": root_data_dir})
+
+    tink_dir = _expand_vars_and_user(_apply_placeholders(tink_dir_raw, placeholders))
+    logs_dir = _expand_vars_and_user(_apply_placeholders(logs_dir_raw, placeholders))
+
+    log_cfg = cfg.get("logging", {}) if isinstance(cfg.get("logging"), dict) else {}
+    log_level = (log_cfg.get("level") or "INFO").upper()
+
+    def _rel_to_app_if_needed(p: str) -> str:
+        if not p:
+            return p
+        if not os.path.isabs(p):
+            return os.path.normpath(os.path.join(app_dir, p))
+        return p
+
+    root_data_dir = _rel_to_app_if_needed(root_data_dir)
+    tink_dir = _rel_to_app_if_needed(tink_dir)
+    logs_dir = _rel_to_app_if_needed(logs_dir)
+
+    daily_log_filename = f"{datetime.now().strftime('%Y%m%d')}.log"
+    log_file = os.path.join(logs_dir, daily_log_filename)
+
+    return {
+        "root_data_dir": root_data_dir,
+        "tink_dir": tink_dir,
+        "logs_dir": logs_dir,
+        "log_file": log_file,
+        "log_level": log_level
+    }
+
+if not os.path.exists(CONFIG_FILE):
+    os.makedirs(APP_DIR, exist_ok=True)
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(_default_config_for(TINK_ID), f, indent=4)
+
+with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+    config = json.load(f)
+
+changed = _deep_fill(config, _default_config_for(TINK_ID))
+
+
+UI_CFG = config.get("ui", {})
+
+CONTINUE_COUNTDOWN_SECONDS = int(UI_CFG.get("continue_countdown_seconds", 2))
+FILL_LABEL = bool(UI_CFG.get("fill_label", False))
+
+cfg_tid = _to_tink_id(config.get("tink_id", "")) or TINK_ID
+if config.get("tink_id") != cfg_tid:
+    config["tink_id"] = cfg_tid
+    changed = True
+
+RESOLVED = _resolve_paths_from_config(config, cfg_tid, APP_DIR)
+
+
+try:
+    os.makedirs(RESOLVED["tink_dir"], exist_ok=True)
+    os.makedirs(RESOLVED["logs_dir"], exist_ok=True)
+    log_dir = os.path.dirname(RESOLVED["log_file"]) if RESOLVED["log_file"] else RESOLVED["logs_dir"]
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
+except Exception:
+    local_logs = os.path.join(APP_DIR, "logs", cfg_tid)
+    os.makedirs(local_logs, exist_ok=True)
+    RESOLVED["logs_dir"] = local_logs
+  
+    RESOLVED["log_file"] = os.path.join(local_logs, f"{datetime.now().strftime('%Y%m%d')}.log")
+
+if changed:
+    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=4)
+
+TINK_ID = cfg_tid
+DATA_TINK_DIR = RESOLVED["tink_dir"]
+LOG_DIR = RESOLVED["logs_dir"]
+APP_LOG_FILE = RESOLVED["log_file"]
+
+
+formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+root_logger = logging.getLogger()
+root_logger.setLevel(getattr(logging, RESOLVED["log_level"], logging.INFO))
+
+
+for h in list(root_logger.handlers):
+    if isinstance(h, logging.FileHandler):
+        root_logger.removeHandler(h)
+
+try:
+    file_handler = logging.FileHandler(APP_LOG_FILE, encoding="utf-8")
+except Exception:
+
+    file_handler = logging.StreamHandler(sys.stdout)
+
+file_handler.setLevel(root_logger.level)
+file_handler.setFormatter(formatter)
+root_logger.addHandler(file_handler)
+
+logger = logging.getLogger(__name__)
+logger.info(f"Application started for {TINK_ID}")
+logger.info(f"Using config: {CONFIG_FILE}")
+logger.info(f"Data dir (tink_dir): {globals().get('DATA_TINK_ID', DATA_TINK_DIR)}")
+logger.info(f"Logging to:   {APP_LOG_FILE}")
+
+try:
+    from pywinauto.application import Application
+except ImportError:
+    Application = None
+    logger.warning("pywinauto not installed. Mapper.NET automation may be limited.")
+
+try:
+    import pyautogui
+except ImportError:
+    pyautogui = None
+    logger.warning("pyautogui not installed. Hotkey fallback may be unavailable.")
+
+try:
+    logger.info(f"Python Version: {sys.version.split()[0]}")
+    from PyQt5 import QtCore as _qtcore_
+    logger.info(f"PyQt Version: {_qtcore_.PYQT_VERSION_STR}")
+    logger.info(f"Torch Version: {torch.__version__}")
+except Exception:
+    pass
+
+_P_COOLDOWN = 0.4
+_last_p_time = 0
+
+
+def _coerce_to_str(value):
+    if value is None:
+        return ""
+    if isinstance(value, (set, list, tuple)):
+        for v in value:
+            if v:
+                return str(v).strip()
+        return ""
+    if isinstance(value, dict):
+        for k in ("title", "name", "window_title"):
+            if k in value and value[k]:
+                return str(value[k]).strip()
+        return str(value).strip()
+    return str(value).strip()
+
+def _is_app_or_mapper(fg_title: str) -> bool:
+    if not fg_title:
+        return False
+    s = str(fg_title).strip()
+    if f"Inking_Detection_System_{TINK_ID}" in s:
+        return True
+    if "Live Stream Fullscreen" in s:
+        return True
+    if "Image Snapped" in s:
+        return True
+    if s.startswith("Mapper.NET"):
+        return True
+    return False
+
+def start_instant_mapper_p():
+    if keyboard is None or Application is None:
+        logging.warning("⚠️ Keyboard or pywinauto not available.")
+        return
+
+    title_re = config["mapper"]["title_re"]
+    last_p_time = 0
+    P_COOLDOWN = 0.4
+
+    def send_p_to_mapper_local():
+        try:
+            app = Application(backend="uia").connect(
+                title_re=title_re, timeout=0.3
+            )
+            dlg = app.window(title_re=title_re)
+            dlg.set_focus()
+            keyboard.send("p", do_press=True, do_release=True)
+            logging.info("⚡ Sent 'P' to Mapper.NET (hotkey)")
+            return True
+        except Exception as e:
+            logging.warning(f"⚠️ Failed to send 'P' (hotkey): {e}")
+            return False
+
+    def on_key_event(e):
+        nonlocal last_p_time
+        if e.event_type != "down" or e.name.lower() != "p":
+            return
+
+        now = time.time()
+        if now - last_p_time < P_COOLDOWN:
+            return
+
+        fg = _coerce_to_str(checkfront.get_foreground_window_info())
+        if _is_app_or_mapper(fg):
+            last_p_time = now
+            threading.Thread(
+                target=send_p_to_mapper_local,
+                daemon=True
+            ).start()
+
+    logging.info("🟠 Instant Mapper.NET listener active — press 'P'.")
+    keyboard.hook(on_key_event)
+    keyboard.wait()
+
+if keyboard is not None:
+    threading.Thread(target=start_instant_mapper_p, daemon=True).start()
+
+_HWND_RE = re.compile(r"HWND=0x([0-9A-Fa-f]+)")
+_PARENT_RE = re.compile(r"Parent=0x([0-9A-Fa-f]+)")
+hwnd = None
+parent_hwnd = None
+
+class _HWNDLogCatcher(logging.Handler):
+    def emit(self, record):
+        global hwnd, parent_hwnd
+        msg = record.getMessage()
+        if "HWND=0x" in msg:
+            m = _HWND_RE.search(msg)
+            p = _PARENT_RE.search(msg)
+            if m:
+                try:
+                    hwnd = int(m.group(1), 16)
+                    logging.info(f"✅ HWND initialized: 0x{hwnd:08X} ({hwnd})")
+                except ValueError:
+                    logging.warning("⚠️ Failed to convert HWND hex to int.")
+            if p:
+                try:
+                    parent_hwnd = int(p.group(1), 16)
+                    logging.info(f"ℹ️ Parent HWND: 0x{parent_hwnd:08X} ({parent_hwnd})")
+                except ValueError:
+                    logging.warning("⚠️ Failed to convert Parent HWND hex to int.")
+
+def _run_continue_and_capture_hwnd():
+    catcher = _HWNDLogCatcher()
+    root = logging.getLogger()
+    root.addHandler(catcher)
+    try:
+        ContinueHotKey.main()
+    finally:
+        root.removeHandler(catcher)
+
+BM_CLICK = 0x00F5
+SendMessageW = ctypes.windll.user32.SendMessageW
+
+def click_button():
+    global hwnd
+    _run_continue_and_capture_hwnd()
+    if hwnd:
+        SendMessageW(hwnd, BM_CLICK, 0, 0)
+        logging.info(f"✅ Clicked button on HWND=0x{hwnd:08X}")
+    else:
+        logging.warning("⚠️ HWND not initialized yet.")
+
+_LAST_ENTER_TS = 0
+_DEBOUNCE_MS = 250
+
+def _debounced_enter():
+    global _LAST_ENTER_TS
+    now_ms = time.time() * 1000
+    if now_ms - _LAST_ENTER_TS >= _DEBOUNCE_MS:
+        _LAST_ENTER_TS = now_ms
+        return True
+    return False
+
+def start_enter_listener():
+    if keyboard is None:
+        return
+
+    def on_key_event(e):
+        if e.event_type != "down":
+            return
+        if e.name.lower() not in ("enter", "return"):
+            return
+
+        raw_fg = checkfront.get_foreground_window_info()
+        fg = _coerce_to_str(raw_fg)
+
+        if not _is_app_or_mapper(fg):
+            return
+
+        logging.info("✅ ENTER pressed")
+
+    
+        click_button()
+
+      
+        app = QtWidgets.QApplication.instance()
+        if app:
+            w = app.activeWindow()
+            if w and hasattr(w, "detect_paused") and w.detect_paused:
+                QtCore.QTimer.singleShot(0, w._on_continue)
+
+    keyboard.hook(on_key_event)
+    keyboard.wait()
+if keyboard is not None:
+    threading.Thread(target=start_enter_listener, daemon=True).start()
+
+NEAR_EPS = 2.0 
+
+def box_area(box):
+    x1, y1, x2, y2 = map(float, box)
+    return max(1.0, (x2 - x1) * (y2 - y1))
+
+def is_fully_inside(inner, outer, eps=NEAR_EPS):
+    xi1, yi1, xi2, yi2 = map(float, inner)
+    xo1, yo1, xo2, yo2 = map(float, outer)
+    return (xi1 >= xo1 - eps and yi1 >= yo1 - eps and
+            xi2 <= xo2 + eps and yi2 <= yo2 + eps)
+
+def intersects_excluding_same_side(a, b, min_overlap=1.0, eps=NEAR_EPS):
+    x1A, y1A, x2A, y2A = map(float, a)
+    x1B, y1B, x2B, y2B = map(float, b)
+
+    x_left   = max(x1A, x1B)
+    y_top    = max(y1A, y1B)
+    x_right  = min(x2A, x2B)
+    y_bottom = min(y2A, y2B)
+
+    overlap_w = x_right - x_left
+    overlap_h = y_bottom - y_top
+
+    if overlap_w > 0 and overlap_h > 0:
+        inter_area = overlap_w * overlap_h
+        if inter_area < min_overlap:
+            return False
+        if is_fully_inside(a, b, eps) or is_fully_inside(b, a, eps):
+            return False
+        return True
+    return False
+
+def normalize_class(name: str) -> str:
+    if not name:
+        return ""
+    s = re.sub(r"[^a-z0-9]+", "", str(name).lower())
+
+    if s in {"inkdot", "ink", "dot", "inkdotorange", "inkdotred", "inkdots"}:
+        return "ink_dot"
+    if s.startswith("inkdot") or (s.startswith("ink") and "dot" in s):
+        return "ink_dot"
+
+    if s in {"die", "refdie", "dies", "diewindow", "diewafer", "diearea", "ref"}:
+        return "die"
+    if s.startswith("die"):
+        return "die"
+
+    if s in {"keypattern", "key", "keypatterns", "keypatternwith", "keypatternwithout"}:
+        return "key_pattern"
+
+    if s in {"doughnut", "donut", "ring", "shape", "shapes", "defectring"}:
+        return "shape"
+
+    return s
+
+def filter_detections_by_class_confidence(
+    detections,
+    ink_conf_pct: float,
+    shape_conf_pct: float,
+):
+   
+    ink_thr = float(ink_conf_pct) / 100.0
+    shape_thr = float(shape_conf_pct) / 100.0
+
+    filtered = []
+
+    for cls, conf, cls_id, box in detections:
+        ncls = normalize_class(cls)
+
+        if ncls == "ink_dot":
+            if conf >= ink_thr:
+                filtered.append((cls, conf, cls_id, box))
+
+        elif ncls == "shape":
+            if conf >= shape_thr:
+                filtered.append((cls, conf, cls_id, box))
+
+        else:
+           
+            filtered.append((cls, conf, cls_id, box))
+
+    return filtered
+
+def compute_alignment_deltas(ref1, ref2):
+    if not ref1 or not ref2:
+        return None
+    x1a, y1a, x2a, y2a = map(float, ref1)
+    x1b, y1b, x2b, y2b = map(float, ref2)
+    dx_left   = x1b - x1a
+    dx_right  = x2b - x2a
+    dy_top    = y1b - y1a
+    dy_bottom = y2b - y2a
+    dx_avg = 0.5 * (dx_left + dx_right)
+    dy_avg = 0.5 * (dy_top + dy_bottom)
+    return {
+        "left": dx_left,
+        "right": dx_right,
+        "top": dy_top,
+        "bottom": dy_bottom,
+        "dx": dx_avg,
+        "dy": dy_avg
+    }
+
+def snap_ref2_to_ref1_grid(ref1_box, raw_ref2_box, image_shape):
+    if not ref1_box or not raw_ref2_box:
+        return raw_ref2_box
+
+    cells, _ = _grid_cells_from_ref(ref1_box, image_shape, only_full=True)
+
+    rx1, ry1, rx2, ry2 = map(float, raw_ref2_box)
+
+    for (cx1, cy1, cx2, cy2) in cells:
+      
+        if (
+            rx1 >= cx1 and ry1 >= cy1 and
+            rx2 <= cx2 and ry2 <= cy2
+        ):
+        
+            dx_l = rx1 - cx1
+            dy_t = ry1 - cy1
+            dx_r = rx2 - cx2
+            dy_b = ry2 - cy2
+
+            r1x1, r1y1, r1x2, r1y2 = map(float, ref1_box)
+
+        
+            return (
+                int(round(r1x1 + dx_l)),
+                int(round(r1y1 + dy_t)),
+                int(round(r1x2 + dx_r)),
+                int(round(r1y2 + dy_b))
+            )
+
+    return raw_ref2_box
+
+def _grid_cells_from_ref(ref_box, image_shape, only_full=True):
+    
+    if not ref_box or not image_shape:
+        return ([], None)
+
+    H, W = image_shape[:2]
+    x1, y1, x2, y2 = map(float, ref_box)
+
+    cell_w = max(1.0, x2 - x1)
+    cell_h = max(1.0, y2 - y1)
+
+ 
+    cx_ref = (x1 + x2) / 2.0
+    cy_ref = (y1 + y2) / 2.0
+
+
+    gx0 = cx_ref - cell_w / 2.0
+    gy0 = cy_ref - cell_h / 2.0
+
+    cells = []
+
+ 
+    for row in (-1, 0, 1):
+        for col in (-1, 0, 1):
+            cx = gx0 + col * cell_w
+            cy = gy0 + row * cell_h
+
+            cx1 = int(round(cx))
+            cy1 = int(round(cy))
+            cx2 = int(round(cx + cell_w))
+            cy2 = int(round(cy + cell_h))
+
+            if only_full:
+                if (
+                    cx1 < 0 or cy1 < 0 or
+                    cx2 > W or cy2 > H or
+                    (cx2 - cx1) < 1 or
+                    (cy2 - cy1) < 1
+                ):
+                    continue
+
+            cells.append((cx1, cy1, cx2, cy2))
+
+    return cells, (gx0, gy0, cell_w, cell_h)
+
+def _rect_intersection(a, b):
+    ax1, ay1, ax2, ay2 = map(float, a)
+    bx1, by1, bx2, by2 = map(float, b)
+    x1 = max(ax1, bx1); y1 = max(ay1, by1)
+    x2 = min(ax2, bx2); y2 = min(ay2, by2)
+    if x2 > x1 and y2 > y1:
+        return (x1, y1, x2, y2)
+    return None
+
+def _rects_overlap(a, b, min_overlap=1.0):
+    inter = _rect_intersection(a, b)
+    if not inter:
+        return False
+    x1, y1, x2, y2 = inter
+    return (x2 - x1) * (y2 - y1) >= float(min_overlap)
+
+def project_ref2_boxes_over_grid(ref1_box, ref2_box, image_shape):
+    
+    if not ref1_box or not ref2_box or not image_shape:
+        return []
+
+    H, W = image_shape[:2]
+
+    cells, grid_info = _grid_cells_from_ref(ref1_box, image_shape, only_full=True)
+    if not grid_info or not cells:
+        return []
+
+    gx, gy, cell_w, cell_h = grid_info
+
+    center_row = []
+    for (cx1, cy1, cx2, cy2) in cells:
+        cell_center_y = (cy1 + cy2) / 2.0
+        if abs(cell_center_y - (gy + cell_h / 2.0)) < 1e-6:
+            center_row.append((cx1, cy1, cx2, cy2))
+
+    d = compute_alignment_deltas(ref1_box, ref2_box)
+    if not d:
+        return []
+
+    pairs = []
+    for (cx1, cy1, cx2, cy2) in center_row:
+        x1 = int(round(cx1 + d["left"]))
+        y1 = int(round(cy1 + d["top"]))
+        x2 = int(round(cx2 + d["right"]))
+        y2 = int(round(cy2 + d["bottom"]))
+
+        if x1 < 0 or y1 < 0 or x2 > W or y2 > H:
+            continue
+
+        if (x2 - x1) > 1 and (y2 - y1) > 1:
+            pairs.append(((x1, y1, x2, y2), (cx1, cy1, cx2, cy2)))
+
+    return pairs
+
+def find_bad_inking_pairs(
+    detections,
+    ref1_box,
+    ref2_box,
+    image_shape,
+    small_min_pct: float = 2.0,
+    small_max_pct: float = 7.0,
+    detect_intersect: bool = True,
+    detect_shape: bool = True,
+    detect_small: bool = True,
+    shapes_must_be_in_ref2: bool = True,
+    max_shapes_per_frame: int = 10,
+    mask_set: str | None = None,
+):
+    """
+    max_shapes_per_frame is enforced ONLY for mask sets:
+    BH36, BB83_AZ, AD77
+    """
+
+    # ---------------------------------------------------------
+    # Mask sets where shape count limit is ACTIVE
+    # ---------------------------------------------------------
+    SHAPE_LIMIT_MASKS = {"BH36", "BB83_AZ", "AD77"}
+    mask_set_norm = (mask_set or "").strip().upper()
+    enforce_shape_limit = mask_set_norm in SHAPE_LIMIT_MASKS
+
+    violations = {
+        "shapes": [],
+        "small": [],
+        "intersect": [],
+    }
+
+    # ---------------------------------------------------------
+    # Split detections
+    # ---------------------------------------------------------
+    shapes = [
+        box for cls, _, _, box in detections
+        if normalize_class(cls) == "shape"
+    ]
+
+    ink_dots = [
+        box for cls, _, _, box in detections
+        if normalize_class(cls) == "ink_dot"
+    ]
+
+    # ---------------------------------------------------------
+    # SHAPE VIOLATION CHECK
+    # ---------------------------------------------------------
+    if detect_shape:
+
+        # ✅ FIXED: >= instead of >
+        if enforce_shape_limit and len(shapes) >= max_shapes_per_frame:
+            logging.info(
+                "🟡 Shape violations skipped | mask=%s | shapes=%d >= limit=%d",
+                mask_set_norm,
+                len(shapes),
+                max_shapes_per_frame,
+            )
+
+        else:
+            if ref1_box and image_shape and len(shapes) >= 2:
+
+                grid_cells, _ = _grid_cells_from_ref(
+                    ref1_box,
+                    image_shape,
+                    only_full=False,
+                )
+
+                if len(grid_cells) == 9:
+                    middle_row = grid_cells[3:6]
+                    top_bottom = grid_cells[0:3] + grid_cells[6:9]
+
+                    for shape in shapes:
+                        overlaps_middle = any(
+                            _rects_overlap(shape, cell, min_overlap=0.5)
+                            for cell in middle_row
+                        )
+
+                        overlaps_other = any(
+                            _rects_overlap(shape, cell, min_overlap=0.5)
+                            for cell in top_bottom
+                        )
+
+                        if overlaps_middle or (overlaps_middle and overlaps_other):
+                            violations["shapes"].append(shape)
+
+    # ---------------------------------------------------------
+    # Exit if references missing
+    # ---------------------------------------------------------
+    if not (ref1_box and ref2_box and image_shape):
+        return violations
+
+    # ---------------------------------------------------------
+    # Project REF2 over grid
+    # ---------------------------------------------------------
+    projected_pairs = project_ref2_boxes_over_grid(
+        ref1_box,
+        ref2_box,
+        image_shape,
+    )
+
+    projected_ref2_list = [p for (p, _) in projected_pairs]
+
+    # ---------------------------------------------------------
+    # SMALL INK DOT CHECK  (✅ FIXED rounding)
+    # ---------------------------------------------------------
+    if detect_small:
+        small_min = min(float(small_min_pct), float(small_max_pct))
+        small_max = max(float(small_min_pct), float(small_max_pct))
+
+        for ink_box in ink_dots:
+            ink_area = box_area(ink_box)
+
+            for ref2_proj in projected_ref2_list:
+                if not is_fully_inside(ink_box, ref2_proj, eps=NEAR_EPS):
+                    continue
+
+                ref_area = box_area(ref2_proj)
+                if ref_area <= 0:
+                    continue
+
+                pct = (ink_area / ref_area) * 100.0
+                pct_r = round(pct, 1)  # ✅ IMPORTANT FIX
+
+                if small_min <= pct_r <= small_max:
+                    violations["small"].append((ink_box, ref2_proj))
+                    break
+
+    # ---------------------------------------------------------
+    # INTERSECT CHECK
+    # ---------------------------------------------------------
+    if detect_intersect:
+        for ink_box in ink_dots:
+            if any(
+                is_fully_inside(ink_box, r2, eps=NEAR_EPS)
+                for r2 in projected_ref2_list
+            ):
+                continue
+
+            for ref2_proj in projected_ref2_list:
+                if intersects_excluding_same_side(
+                    ink_box,
+                    ref2_proj,
+                    min_overlap=1.0,
+                    eps=NEAR_EPS,
+                ):
+                    violations["intersect"].append((ink_box, ref2_proj))
+                    break
+
+    return violations
+
+def apply_red_override(drawn, violations, ink_masks):
+    red = (0, 0, 255)
+    thin = 1
+    small_font = 0.5
+    small_thick = 1
+
+    for shape_box in violations.get("shapes", []):
+        x1, y1, x2, y2 = map(int, shape_box)
+        cv2.rectangle(drawn, (x1, y1), (x2, y2), red, thin)
+
+    for ink_box, _ref2_proj in violations.get("small", []):
+        x1, y1, x2, y2 = map(int, ink_box)
+        cv2.rectangle(drawn, (x1, y1), (x2, y2), red, thin)
+        cv2.putText(
+            drawn, "SMALL", (x1 + 3, max(15, y1 + 14)),
+            cv2.FONT_HERSHEY_SIMPLEX, small_font, red, small_thick, cv2.LINE_AA
+        )
+
+    for ink_box, _ref2_proj in violations.get("intersect", []):
+        ix1, iy1, ix2, iy2 = map(int, ink_box)
+        cv2.rectangle(drawn, (ix1, iy1), (ix2, iy2), red, thin)
+        cv2.putText(
+            drawn, "LOCATION", (ix1 + 4, max(15, iy1 + 14)),
+            cv2.FONT_HERSHEY_SIMPLEX, small_font, red, small_thick, cv2.LINE_AA
+        )
+
+    return drawn
+
+class DetectionWorker(QtCore.QObject):
+    result_ready = QtCore.pyqtSignal(object, object, object, object)  
+    idle = QtCore.pyqtSignal()
+
+    def __init__(self, detector: Detector):
+        super().__init__()
+        self.detector = detector
+
+    @QtCore.pyqtSlot(object, float)
+    def run_once(self, frame, blur_variance):
+        try:
+            logging.info(
+                "[WORKER] Processing frame | motion=STOP | blur=%.2f",
+                blur_variance
+            )
+
+            raw_copy = frame.copy()
+            drawn, detections, ref_box = self.detector.process_frame(
+                frame, blur_variance=blur_variance, return_results=True
+            )
+
+            logging.info("[WORKER] Result ready | detections=%d",
+                        len(detections) if detections else 0)
+
+            self.result_ready.emit(drawn, detections, ref_box, raw_copy)
+
+        except Exception as ex:
+            logging.exception("DetectionWorker error: %s", ex)
+        finally:
+            self.idle.emit()
+
+class ThumbnailStrip(QtWidgets.QWidget):
+    def __init__(self, thumb_size=(160, 120), max_items=20, parent=None):
+        super().__init__(parent)
+        self.thumb_w, self.thumb_h = thumb_size
+        self.max_items = max_items
+        self.items = []
+
+        self.inner = QtWidgets.QWidget()
+        self.inner_layout = QtWidgets.QHBoxLayout(self.inner)
+        self.inner_layout.setContentsMargins(6, 6, 6, 6)
+        self.inner_layout.setSpacing(6)
+
+        self.scroll = QtWidgets.QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setWidget(self.inner)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setMinimumHeight(self.thumb_h + 40)
+        self.scroll.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.addWidget(self.scroll)
+
+    def add_thumbnail(self, np_img, folder_name=None, show_label=True):
+        if np_img is None:
+            return
+        rgb = cv2.cvtColor(np_img, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb.shape
+        qimg = QtGui.QImage(rgb.data, w, h, 3 * w, QtGui.QImage.Format_RGB888)
+        pix = QtGui.QPixmap.fromImage(qimg).scaled(self.thumb_w, self.thumb_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+        container = QtWidgets.QVBoxLayout()
+        widget = QtWidgets.QWidget()
+        widget.setLayout(container)
+
+        lbl_img = QtWidgets.QLabel()
+        lbl_img.setPixmap(pix)
+        lbl_img.setFixedSize(self.thumb_w, self.thumb_h)
+        lbl_img.setCursor(Qt.PointingHandCursor)
+        lbl_img.mousePressEvent = lambda e, img=np_img: self._show_popup(img)
+        container.addWidget(lbl_img, alignment=Qt.AlignCenter)
+
+        if show_label and folder_name is not None:
+            lbl_txt = QtWidgets.QLabel(folder_name)
+            lbl_txt.setAlignment(Qt.AlignCenter)
+            lbl_txt.setStyleSheet("font-size:11px; color:#aaa;")
+            container.addWidget(lbl_txt)
+
+        self.inner_layout.addWidget(widget)
+        self.items.append(widget)
+
+        while len(self.items) > self.max_items:
+            old = self.items.pop(0)
+            old.setParent(None)
+            old.deleteLater()
+
+        self.scroll.horizontalScrollBar().setValue(self.scroll.horizontalScrollBar().maximum())
+
+    def _show_popup(self, np_img):
+        top = self.window()
+        if not isinstance(top, QtWidgets.QWidget):
+            top = self.parent()
+
+        popup = ImagePopup(np_img, top, from_thumbnail=True)
+        popup.setModal(False)
+        popup.show()
+
+    def clear(self):
+        for it in self.items:
+            it.setParent(None)
+            it.deleteLater()
+        self.items.clear()
+
+class PartLotDialog(QtWidgets.QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Insert")
+        self.setModal(True)
+
+        self.mask_set = ""
+
+        layout = QtWidgets.QFormLayout(self)
+
+        self.mask_edit = QtWidgets.QLineEdit()
+        self.part_edit = QtWidgets.QLineEdit()
+        self.lot_edit = QtWidgets.QLineEdit()
+
+        self.mask_edit.setPlaceholderText("Enter Mask Set")
+        self.part_edit.setPlaceholderText("Enter Part ID")
+        self.lot_edit.setPlaceholderText("Enter Lot ID")
+
+        regex = QtCore.QRegularExpression(r"^[A-Za-z0-9_\-]{1,64}$")
+        validator = QtGui.QRegularExpressionValidator(regex, self)
+        self.mask_edit.setValidator(validator)
+        self.part_edit.setValidator(validator)
+        self.lot_edit.setValidator(validator)
+
+        layout.addRow("Mask Set:", self.mask_edit)
+        layout.addRow("Part ID:", self.part_edit)
+        layout.addRow("Lot ID:", self.lot_edit)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
+        )
+        layout.addWidget(buttons)
+
+        self.ok_btn = buttons.button(QtWidgets.QDialogButtonBox.Ok)
+        cancel_btn = buttons.button(QtWidgets.QDialogButtonBox.Cancel)
+
+        if self.ok_btn:
+            self.ok_btn.setAutoDefault(False)
+            self.ok_btn.setDefault(False)
+        if cancel_btn:
+            cancel_btn.setAutoDefault(False)
+            cancel_btn.setDefault(False)
+
+        self.ok_btn.setEnabled(False)
+
+        self.mask_edit.textChanged.connect(self._update_ok_enabled)
+        self.part_edit.textChanged.connect(self._update_ok_enabled)
+        self.lot_edit.textChanged.connect(self._update_ok_enabled)
+
+        self.part_edit.returnPressed.connect(self.lot_edit.setFocus)
+        self.lot_edit.returnPressed.connect(self._try_accept)
+
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        self.setTabOrder(self.mask_edit, self.part_edit)
+        self.setTabOrder(self.part_edit, self.lot_edit)
+        self.setTabOrder(self.lot_edit, self.ok_btn)
+
+    def _update_ok_enabled(self):
+        fields_ok = all([
+            bool(self.mask_edit.text().strip()),
+            bool(self.part_edit.text().strip()),
+            bool(self.lot_edit.text().strip()),
+        ])
+        self.ok_btn.setEnabled(fields_ok)
+
+    def _try_accept(self):
+        if self.ok_btn.isEnabled():
+            self.accept()
+
+    def accept(self):
+        self.mask_set = self.mask_edit.text().strip()
+        self.part_id = self.part_edit.text().strip()
+        self.lot_id = self.lot_edit.text().strip()
+
+        if not self.mask_set or not self.part_id or not self.lot_id:
+            QtWidgets.QMessageBox.warning(
+                self, "Missing", "Mask Set, Part ID and Lot ID are required."
+            )
+            return
+
+        super().accept()
+
+class ImagePopup(QtWidgets.QDialog):
+    def __init__(self, np_img, log_text_or_parent=None, parent=None, *, from_thumbnail=False):
+
+        self.from_thumbnail = from_thumbnail
+
+        if isinstance(log_text_or_parent, str):
+            log_text = log_text_or_parent
+        elif isinstance(log_text_or_parent, QtWidgets.QWidget):
+            parent = log_text_or_parent
+            log_text = ""
+        else:
+            log_text = ""
+
+        super().__init__(parent)
+        self.setWindowTitle("Image Snapped")
+        self.setWindowFlags(self.windowFlags() | Qt.WindowCloseButtonHint)
+
+        layout = QtWidgets.QVBoxLayout(self)
+
+        self.np_img = None
+        try:
+            self.np_img = np_img.copy() if isinstance(np_img, np.ndarray) else None
+        except Exception:
+            self.np_img = None
+
+        rgb = cv2.cvtColor(np_img, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb.shape
+        self.qimg = QtGui.QImage(rgb.data, w, h, 3 * w, QtGui.QImage.Format_RGB888)
+        self.original_pix = QtGui.QPixmap.fromImage(self.qimg)
+
+        screen = QtWidgets.QApplication.primaryScreen().availableGeometry()
+        max_width, max_height = screen.width() - 100, screen.height() - 150
+        win_width = min(w, max_width)
+        win_height = min(h, max_height)
+        self.resize(win_width, win_height)
+
+        w_ratio = win_width / w
+        h_ratio = win_height / h
+        self.scale_factor = min(w_ratio, h_ratio, 1.0)
+
+        self.pix = self.original_pix.scaled(
+            self.original_pix.size() * self.scale_factor,
+            QtCore.Qt.KeepAspectRatio,
+            QtCore.Qt.SmoothTransformation
+        )
+
+        self.label = QtWidgets.QLabel()
+        self.label.setPixmap(self.pix)
+        self.label.setAlignment(QtCore.Qt.AlignCenter)
+
+        self.scroll = QtWidgets.QScrollArea()
+        self.scroll.setWidget(self.label)
+        self.scroll.setWidgetResizable(True)
+        layout.addWidget(self.scroll, stretch=3)
+
+        btn_layout = QtWidgets.QHBoxLayout()
+        zoom_in_btn = QtWidgets.QPushButton("Zoom In")
+        zoom_out_btn = QtWidgets.QPushButton("Zoom Out")
+        reset_btn = QtWidgets.QPushButton("Reset Zoom")
+
+        btn_layout.addWidget(zoom_in_btn)
+        btn_layout.addWidget(zoom_out_btn)
+        btn_layout.addWidget(reset_btn)
+        btn_layout.addStretch(1)
+
+        self.popup_continue_btn = QtWidgets.QPushButton("Continue")
+        self.popup_continue_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #28a745; color: white;
+                font-size: 14px; font-weight: bold;
+                padding: 6px 16px; border-radius: 6px;
+            }
+            QPushButton:hover { background-color: #218838; }
+            QPushButton:pressed { background-color: #1e7e34; }
+        """)
+        btn_layout.addWidget(self.popup_continue_btn)
+        layout.addLayout(btn_layout)
+
+        self.popup_continue_btn.clicked.connect(self._continue_via_parent)
+        zoom_in_btn.clicked.connect(self.zoom_in)
+        zoom_out_btn.clicked.connect(self.zoom_out)
+        reset_btn.clicked.connect(self.reset_zoom)
+
+
+    def _find_main_parent(self):
+        p = self.parent()
+        for _ in range(20):
+            if hasattr(p, "_on_continue") and hasattr(p, "modes"):
+                return p
+            p = getattr(p, "parent", lambda: None)()
+        w = self.window()
+        if hasattr(w, "_on_continue"):
+            return w
+        return None
+
+    def _continue_via_parent(self):
+        main = self._find_main_parent()
+        if main and hasattr(main, "_on_continue"):
+            main._on_continue()
+            self.close()
+
+
+    def zoom_in(self):
+        self.scale_factor *= 1.25
+        self.apply_zoom()
+
+    def zoom_out(self):
+        self.scale_factor /= 1.25
+        self.apply_zoom()
+
+    def reset_zoom(self):
+        self.scale_factor = 1.0
+        self.apply_zoom()
+
+    def apply_zoom(self):
+        pix = self.original_pix.scaled(
+            self.original_pix.size() * self.scale_factor,
+            QtCore.Qt.KeepAspectRatio,
+            QtCore.Qt.SmoothTransformation
+        )
+        self.label.setPixmap(pix)
+
+
+    def closeEvent(self, event):
+        if self.from_thumbnail:
+            logging.info("✅ Thumbnail ImagePopup closed (no CONTINUE warning).")
+            event.accept()
+            return
+
+        try:
+            main = self._find_main_parent()
+            if main:
+                main.detect_paused = True
+                main._show_continue_warning()
+                logging.info("🟥 Violation popup closed — waiting for CONTINUE")
+        except Exception as e:
+            logging.exception("Popup close handling failed: %s", e)
+
+        event.accept()
+
+def write_detection_state(session_dir: str, state: str):
+    try:
+        if not session_dir:
+            return
+
+        os.makedirs(session_dir, exist_ok=True)
+
+        log_path = os.path.join(session_dir, "detection_state.log")
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"{ts} | DETECTION {state}\n")
+
+    except Exception:
+        logging.exception("Failed to write detection_state.log")
+
+class MainWindow(QtWidgets.QWidget):
+    HANDLE_SZ = 8
+
+    def _send_p_to_mapper(self):
+        if Application is None or keyboard is None:
+            logging.warning("⚠️ Cannot send 'P': dependency missing.")
+            return False
+
+        title_re = config["mapper"]["title_re"]
+
+        try:
+            app = Application(backend="uia").connect(
+                title_re=title_re, timeout=0.3
+            )
+            dlg = app.window(title_re=title_re)
+            dlg.set_focus()
+            keyboard.send("p", do_press=True, do_release=True)
+            logging.info("⚡ Sent 'P' to Mapper.NET (UI)")
+            return True
+        except Exception as e:
+            logging.warning(f"⚠️ Failed to send 'P' (UI): {e}")
+            return False
+        
+    def __init__(self):
+        super().__init__()
+        
+        self.motion_state = "MOVE"    
+        self._prev_motion_state = "MOVE"
+
+        self.last_motion_frame = None
+        
+        self._blink_timer = QtCore.QTimer(self)
+        self._blink_timer.setInterval(500)  # ms
+        self._blink_timer.timeout.connect(self._toggle_warning_blink)
+        self._blink_visible = True
+
+       
+        self.motion_threshold = 3.3    
+      
+        self._motion_stop_counter = 0
+        self.MOTION_STOP_FRAMES_REQUIRED = 3
+
+        self.ball_pos = None
+        self.ball_radius = 6
+
+        self.frame_id = 0
+        self.last_stop_frame_id = None
+
+        self.setWindowTitle(f"Inking_Detection_System_{TINK_ID}.26")
+        self.resize(1400, 900)
+
+        self.view_zoom = 1.0
+        self.view_cx = None
+        self.view_cy = None
+        self._dragging = False
+        self._last_mouse_pos = None
+        self._last_frame_shape = None 
+
+        self._wheel_cooldown_until = 0.0
+
+        self._view_roi = None
+        self._pixmap_rect = None
+        self._render_map = None
+
+        self._saved_ref_box1 = None   
+        self._saved_ref_box2 = None   
+        self.ref_draw_mode = False
+        self.ref_draw_target = 1      
+        self._rb_origin_local_pos = None
+        self._rb_active = False
+
+        self.ref_edit_mode = False
+        self.ref_edit_target = 1
+        self._edit_active = False
+        self._edit_handle = None
+        self._edit_last_img_pt = None
+        self._edit_start_box = None
+ 
+        self._hide_prev_grid = False
+
+       
+        self._hover_label_pos = None
+        self._hover_img_pt = None
+        self._hover_target = None
+        self._hover_handle = None
+
+        self._proj_pairs_cache = []
+        self._hover_is_projected = False
+        self._hover_proj_cell = None
+        self._hover_proj_box = None
+
+        self._edit_is_projected = False
+        self._edit_cell_box = None
+        self._edit_start_proj_box = None
+
+        self.worker_thread = None
+        self.worker = None
+        self.worker_busy = False
+
+        self._violation_popup = None
+
+   
+        # Ref1 default color: yellow (BGR)
+        self.COLOR_REF1 = (0, 255, 255)   
+        self.COLOR_REF2 = (0, 255, 255) 
+        self.COLOR_REF2_PROJ = (255, 255, 255) 
+        self.BOX_THICK = 1
+
+        self.session_info = None
+        self.collect_folder = None
+
+        self._setup_ui()
+
+        self.rubberband = QtWidgets.QRubberBand(QtWidgets.QRubberBand.Rectangle, self.video_lbl)
+
+        self._state_init()
+
+        cam_cfg = config["camera"]
+
+        self.camera = CameraThread(cfg=cam_cfg)
+        self.detector = None
+
+        self.ink_masks = []
+
+        self.last_drawn = None
+        self.last_results = None
+
+        self.timer = QtCore.QTimer()
+        self.timer.timeout.connect(self._on_update_frame)
+        self.timer.start(0)
+
+        self._continue_countdown_timer = QtCore.QTimer()
+        self._continue_countdown_timer.setInterval(1000)
+        self._continue_countdown_timer.timeout.connect(self._on_continue_countdown)
+        self._continue_countdown = 0
+
+        self._last_display_frame = None
+
+        self.fullscreen_window = None
+        self.is_fullscreen = False
+
+        self.video_lbl.setFocus(Qt.OtherFocusReason)
+
+        self.stop_shortcut = QtWidgets.QShortcut(QtGui.QKeySequence("S"), self)
+        self.stop_shortcut.activated.connect(self._on_stop_hotkey)  # GATED
+
+        self.esc_shortcut = QtWidgets.QShortcut(QtGui.QKeySequence("Escape"), self)
+        self.esc_shortcut.activated.connect(self._on_escape)
+
+        QtCore.QTimer.singleShot(0, self._toggle_video_fullscreen)
+
+    def _detect_motion(self, frame):
+        if self.last_motion_frame is None:
+            self.last_motion_frame = frame.copy()
+            self._motion_stop_counter = 0
+            return "MOVE"
+
+    
+        diff = cv2.absdiff(frame, self.last_motion_frame)
+        gray = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
+
+      
+        motion_score = float(np.mean(gray))
+
+    
+        self.last_motion_frame = frame.copy()
+
+    
+        if motion_score < self.motion_threshold:
+            self._motion_stop_counter += 1
+        else:
+            self._motion_stop_counter = 0
+            return "MOVE"
+
+      
+        if self._motion_stop_counter >= self.MOTION_STOP_FRAMES_REQUIRED:
+            return "STOP"
+
+        return "MOVE"
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QtCore.QTimer.singleShot(0, self._after_show_layout_ready)
+
+    def _after_show_layout_ready(self):
+        try:
+            if self._last_display_frame is not None:
+                self._show_frame(self._last_display_frame)
+            else:
+                w = max(1, self.video_lbl.width())
+                h = max(1, self.video_lbl.height())
+                placeholder = np.zeros((h, w, 3), dtype=np.uint8)
+                self._show_frame(placeholder)
+        except Exception:
+            pass
+
+    def _setup_ui(self):
+        self._main_layout = QtWidgets.QVBoxLayout(self)
+        main_layout = self._main_layout
+        main_layout.setContentsMargins(8, 8, 8, 8)
+        main_layout.setSpacing(8)
+
+        self.top_bar = QtWidgets.QWidget()
+        top_row = QtWidgets.QHBoxLayout(self.top_bar)
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(6)
+
+        
+        self.start_btn = QtWidgets.QPushButton("Start")
+        self.start_btn.setToolTip("Start new data insertion (Mask/Part/Lot)")
+        self.start_btn.setFixedHeight(36)
+        self.start_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #28a745; color: white;
+                border-radius: 8px; padding: 6px 12px; font-weight: bold;
+            }
+            QPushButton:hover { background-color: #218838; }
+            QPushButton:pressed { background-color: #1e7e34; }
+        """)
+        self.start_btn.clicked.connect(self._on_start)
+
+        self.top_continue_btn = QtWidgets.QPushButton("CONTINUE")
+        self.top_continue_btn.setFixedHeight(36)
+        self.top_continue_btn.setVisible(False)
+        self.top_continue_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #dc3545;
+                color: white;
+                border-radius: 8px;
+                padding: 6px 14px;
+                font-weight: bold;
+                font-size: 14px;
+            }
+            QPushButton:hover { background-color: #c82333; }
+            QPushButton:pressed { background-color: #bd2130; }
+        """)
+        self.top_continue_btn.clicked.connect(self._on_continue)
+
+        self.stop_btn = QtWidgets.QPushButton("Stop")
+        self.stop_btn.setToolTip("Stop detection, unload model, clear refs & data")
+        self.stop_btn.setFixedHeight(36)
+        self.stop_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #dc3545; color: white;
+                border-radius: 8px; padding: 6px 12px; font-weight: bold;
+            }
+            QPushButton:hover { background-color: #c82333; }
+            QPushButton:pressed { background-color: #bd2130; }
+        """)
+        self.stop_btn.clicked.connect(self._on_stop)
+
+        self.ref_btn = QtWidgets.QPushButton("Ref")
+        self.ref_btn.setToolTip("Set references: Draw Ref1 (Align) then Ref2 (Die)")
+        self.ref_btn.setFixedHeight(36)
+        self.ref_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #007bff; color: white;
+                border-radius: 8px; padding: 6px 12px; font-weight: bold;
+            }
+            QPushButton:hover { background-color: #0069d9; }
+            QPushButton:pressed { background-color: #005cbf; }
+        """)
+        self.ref_btn.clicked.connect(self._on_ref_button)
+
+        icon_path = r"C:\Users\zbtc3y\Documents\Syad\Inking Detection 1\Inking Detection 1\icon\fullscreen.jpg"
+        self.fullscreen_btn = QtWidgets.QPushButton()
+        self.fullscreen_btn.setToolTip("Fullscreen")
+        if os.path.exists(icon_path):
+            icon = QtGui.QIcon(icon_path)
+            self.fullscreen_btn.setIcon(icon)
+            self.fullscreen_btn.setIconSize(QtCore.QSize(24, 24))
+        else:
+            self.fullscreen_btn.setText("⛶")
+            font = self.fullscreen_btn.font()
+            font.setPointSize(14)
+            self.fullscreen_btn.setFont(font)
+
+        self.fullscreen_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #ffffff;
+                color: #000000;
+                border: 1px solid #333333;
+                border-radius: 8px;
+                padding: 6px;
+            }
+            QPushButton:hover {
+                background-color: #f2f2f2;
+                border: 1px solid #4d4d4d;
+            }
+            QPushButton:pressed {
+                background-color: #ff8c00;
+                border: 1px solid #cc6f00;
+                color: #000000;
+        }""")
+        self.fullscreen_btn.setFixedSize(36, 36)
+        self.fullscreen_btn.clicked.connect(self._toggle_video_fullscreen)
+
+        self.zoom_reset_btn = QtWidgets.QPushButton("Reset")
+        self.zoom_reset_btn.setFixedHeight(36)
+        self.zoom_reset_btn.setToolTip("Reset Zoom")
+        self.zoom_reset_btn.clicked.connect(self._reset_zoom)
+        self.zoom_reset_btn.hide()
+
+        self.expand_btn = QtWidgets.QPushButton()
+        self.expand_btn.setCheckable(True)
+        self.expand_btn.setChecked(False)
+        self.expand_btn.setStyleSheet("""
+            QPushButton {
+                background-color: darkorange;
+                color: white;
+                border-radius: 8px;
+                padding: 6px 12px;
+                font-weight: bold;
+                font-size: 14px;
+            }
+            QPushButton:hover { background-color: orange; }
+            QPushButton:pressed { background-color: #ff8c00; }
+            QPushButton:checked { background-color: #ff7f00; }
+        """)
+
+        top_row.addWidget(self.top_continue_btn)
+        top_row.addWidget(self.start_btn)
+        top_row.addWidget(self.stop_btn)
+        top_row.addWidget(self.ref_btn)
+        top_row.addWidget(self.fullscreen_btn)
+        top_row.addStretch(1)
+        top_row.addWidget(self.expand_btn)
+        self._main_layout.addWidget(self.top_bar)
+
+        self.status_bar = QtWidgets.QWidget()
+        status_row = QtWidgets.QHBoxLayout(self.status_bar)
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(10)
+
+        self.mode_lbl = QtWidgets.QLabel("Mode: Standby (draw Ref1, then Ref2)")
+        self.model_status_lbl = QtWidgets.QLabel("Model: Not loaded")
+        self.ref1_lbl = QtWidgets.QLabel("Ref1: Not set")
+        self.ref2_lbl = QtWidgets.QLabel("Ref2: Not set")
+
+        self.info_mask_lbl = QtWidgets.QLabel("Mask: -")
+        self.info_part_lbl = QtWidgets.QLabel("Part: -")
+        self.info_lot_lbl = QtWidgets.QLabel("Lot: -")
+        self.info_session_lbl = QtWidgets.QLabel("Session: -")
+
+        subtle = "color:#555;"
+        self.info_mask_lbl.setStyleSheet(subtle)
+        self.info_part_lbl.setStyleSheet(subtle)
+        self.info_lot_lbl.setStyleSheet(subtle)
+        self.info_session_lbl.setStyleSheet(subtle)
+
+        self.blur_lbl = QtWidgets.QLabel("Blur: N/A")
+        self.fps_lbl = QtWidgets.QLabel("FPS:0")
+
+        status_row.addWidget(self.mode_lbl)
+        status_row.addWidget(self.model_status_lbl)
+        status_row.addWidget(self.ref1_lbl)
+        status_row.addWidget(self.ref2_lbl)
+        status_row.addWidget(self.info_mask_lbl)
+        status_row.addWidget(self.info_part_lbl)
+        status_row.addWidget(self.info_lot_lbl)
+        status_row.addWidget(self.info_session_lbl)
+        status_row.addStretch(1)
+        status_row.addWidget(self.blur_lbl)
+        status_row.addWidget(self.fps_lbl)
+
+        self._main_layout.addWidget(self.status_bar)
+
+        self.splitter = QtWidgets.QSplitter(Qt.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+
+        left_frame = QtWidgets.QFrame()
+        lf_layout = QtWidgets.QVBoxLayout(left_frame)
+        lf_layout.setContentsMargins(0, 0, 0, 0)
+
+        self.warning_widget = QtWidgets.QWidget()
+        warn_layout = QtWidgets.QHBoxLayout(self.warning_widget)
+        warn_layout.setContentsMargins(0, 0, 0, 0)
+        self.warning_lbl = QtWidgets.QLabel("")
+        self.warning_lbl.setStyleSheet("""
+            background-color: rgba(200,0,0,200);
+            color: white;
+            font-size:14px;
+            font-weight:bold;
+            padding:6px;
+            border-radius:5px;
+        """)
+        self.warning_lbl.setAlignment(Qt.AlignCenter)
+        self.continue_btn = QtWidgets.QPushButton("Continue")
+        self.continue_btn.setEnabled(False)
+        self.continue_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #28a745; color: white;
+                font-size: 18px; font-weight: bold;
+                padding: 10px 26px; border-radius: 8px;
+            }
+            QPushButton:disabled { background-color: #a5d6a7; color: #ffffff; }
+            QPushButton:hover:!disabled { background-color: #218838; }
+        """)
+        self.continue_btn.setVisible(False)
+
+        self.warning_widget.hide()
+        warn_layout.addWidget(self.warning_lbl)
+        warn_layout.addWidget(self.continue_btn)
+        lf_layout.addWidget(self.warning_widget)
+
+        self.video_lbl = QtWidgets.QLabel()
+        self.video_lbl.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+        self.video_lbl.setMinimumSize(640, 320)
+        self.video_lbl.setAlignment(Qt.AlignCenter)
+        self.video_lbl.setStyleSheet("background: #000000;")
+        self.video_lbl.setScaledContents(False)
+        lf_layout.addWidget(self.video_lbl)
+
+        self.video_lbl.setMouseTracking(True)
+        self.video_lbl.setFocusPolicy(Qt.StrongFocus)
+        self.video_lbl.installEventFilter(self)
+
+        self.splitter.addWidget(left_frame)
+
+        self.controls_widget = QtWidgets.QWidget()
+        ctrl_layout = QtWidgets.QVBoxLayout(self.controls_widget)
+        ctrl_layout.setContentsMargins(6, 6, 6, 6)
+
+        group = QtWidgets.QGroupBox("Detection Controls")
+        form = QtWidgets.QFormLayout()
+        self.conf_spin = QtWidgets.QDoubleSpinBox()
+        self.conf_spin.setRange(0, 100)
+        self.conf_spin.setValue(30)
+
+        self.shape_conf_spin = QtWidgets.QDoubleSpinBox()
+        self.shape_conf_spin.setRange(0, 100)
+        self.shape_conf_spin.setValue(0)
+
+        self.motion_spin = QtWidgets.QDoubleSpinBox()
+        self.motion_spin.setRange(1.0, 10.0)
+        self.motion_spin.setSingleStep(0.5)
+        self.motion_spin.setDecimals(1) 
+        self.motion_spin.setValue(10.0)
+
+        self.motion_spin.valueChanged.connect(
+            lambda v: setattr(self, "motion_threshold", float(v))
+        )
+
+        form.addRow("Motion Threshold (px)", self.motion_spin)
+
+        form.addRow("Ink Dot Confidence (%) ≥", self.conf_spin)
+        form.addRow("Shape Confidence (%) ≥", self.shape_conf_spin)
+        self.area_spin = QtWidgets.QDoubleSpinBox(); self.area_spin.setRange(0,100); self.area_spin.setValue(0)
+        self.blur_spin = QtWidgets.QDoubleSpinBox(); self.blur_spin.setRange(0,1000); self.blur_spin.setValue(100)
+        form.addRow("Area (%-relative to ref area) ≥", self.area_spin)
+        form.addRow("Blur (variance) ≥", self.blur_spin)
+        
+
+        self.show_bad_check = QtWidgets.QCheckBox("Show Only Bad Inking")
+        self.show_bad_check.setChecked(False)
+        form.addRow(self.show_bad_check)
+
+        self.collect_only_check = QtWidgets.QCheckBox("Collect data only on violation (no stop)")
+        self.collect_only_check.setChecked(False)
+        form.addRow(self.collect_only_check)
+
+        self.small_min_spin = QtWidgets.QDoubleSpinBox()
+        self.small_min_spin.setRange(0.0, 100.0); self.small_min_spin.setDecimals(1); self.small_min_spin.setSingleStep(0.5); self.small_min_spin.setValue(2.0)
+        self.small_max_spin = QtWidgets.QDoubleSpinBox()
+        self.small_max_spin.setRange(0.0, 100.0); self.small_max_spin.setDecimals(1); self.small_max_spin.setSingleStep(0.5); self.small_max_spin.setValue(10.0)
+        form.addRow("Small Ink Min (%)", self.small_min_spin)
+        form.addRow("Small Ink Max (%)", self.small_max_spin)
+
+        self.small_min_spin.valueChanged.connect(self._on_small_range_changed)
+        self.small_max_spin.valueChanged.connect(self._on_small_range_changed)
+
+        self.detect_shape_check = QtWidgets.QCheckBox("Detect 'Shape'")
+        self.detect_shape_check.setChecked(True)
+        form.addRow(self.detect_shape_check)
+
+        self.detect_small_check = QtWidgets.QCheckBox("Detect 'Small Ink Dot'")
+        self.detect_small_check.setChecked(True)
+        form.addRow(self.detect_small_check)
+
+        self.detect_intersect_check = QtWidgets.QCheckBox("Detect 'Intersect'")
+        self.detect_intersect_check.setChecked(True)
+        form.addRow(self.detect_intersect_check)
+
+        self.grid_check = QtWidgets.QCheckBox("Show Grid / Refs (G)")
+        self.grid_check.setChecked(True)
+        form.addRow(self.grid_check)
+
+        self.badInking_cd = QtWidgets.QDoubleSpinBox(); self.badInking_cd.setRange(0,300); self.badInking_cd.setValue(2)
+        form.addRow("Bad Inking Cooldown (s)", self.badInking_cd)
+
+        group.setLayout(form)
+        ctrl_layout.addWidget(group)
+
+        self.snap_btn = QtWidgets.QPushButton("Snap Now")
+        self.folder_combo = QtWidgets.QComboBox(); self.folder_combo.addItems(["ink dot", "shape", "intersect", "key pattern"])
+        self.open_folder_btn = QtWidgets.QPushButton("Open Session Folder")
+        ctrl_layout.addWidget(self.snap_btn)
+        ctrl_layout.addWidget(self.folder_combo)
+        ctrl_layout.addWidget(self.open_folder_btn)
+        ctrl_layout.addStretch(1)
+
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.controls_widget)
+        scroll.setMinimumWidth(300)
+        self.splitter.addWidget(scroll)
+
+        self.splitter.setStretchFactor(0,4)
+        self.splitter.setStretchFactor(1,1)
+        self._main_layout.addWidget(self.splitter, stretch=1)
+
+        self.images_btn = QtWidgets.QPushButton("Images", self)
+        self.images_btn.setCheckable(True)
+        self.images_btn.setChecked(False)
+        self._main_layout.addWidget(self.images_btn)
+
+        self.thumbs = ThumbnailStrip(thumb_size=(160, 120), max_items=24)
+        self._main_layout.addWidget(self.thumbs)
+        self.thumbs.setVisible(False)
+        self.images_btn.toggled.connect(self.on_images_toggled)
+
+        self.snap_btn.clicked.connect(self._on_snap_now)
+        self.open_folder_btn.clicked.connect(self._on_open_folder)
+        self.continue_btn.clicked.connect(self._on_continue)
+        self._continue_btn_text = self.continue_btn.text()
+
+        self.grid_check.toggled.connect(self._on_grid_toggled)
+
+
+        self.expand_btn.toggled.connect(self._on_toggle_expand)
+        self._on_toggle_expand(False)
+
+        self._update_info_labels()  
+
+    def _on_small_range_changed(self, *_):
+        minv = float(self.small_min_spin.value())
+        maxv = float(self.small_max_spin.value())
+        if minv > maxv:
+            sender = self.sender()
+            if sender is self.small_min_spin:
+                self.small_max_spin.setValue(minv)
+            else:
+                self.small_min_spin.setValue(maxv)
+
+    def _toggle_warning_blink(self):
+        if not self.warning_widget.isVisible():
+            return
+
+        self._blink_visible = not self._blink_visible
+
+        if self._blink_visible:
+            self.warning_lbl.setStyleSheet("""
+                background-color: rgba(200,0,0,230);
+                color: white;
+                font-size:14px;
+                font-weight:bold;
+                padding:6px;
+                border-radius:5px;
+            """)
+        else:
+            self.warning_lbl.setStyleSheet("""
+                background-color: rgba(200,0,0,60);
+                color: white;
+                font-size:14px;
+                font-weight:bold;
+                padding:6px;
+                border-radius:5px;
+            """)
+
+    def _show_continue_warning(self):
+        self.warning_lbl.setText(
+            "PLEASE PRESS BUTTON CONTINUE TO CONTINUE THE DETECTION"
+        )
+
+        self.warning_widget.show()
+        self.top_continue_btn.setVisible(True)
+
+        if not self._blink_timer.isActive():
+            self._blink_visible = True
+            self._blink_timer.start()
+            
+    def _hide_continue_warning(self):
+        if self._blink_timer.isActive():
+            self._blink_timer.stop()
+
+        self.warning_widget.hide()
+        self.top_continue_btn.setVisible(False)
+
+       
+        self.warning_lbl.setStyleSheet("""
+            background-color: rgba(200,0,0,200);
+            color: white;
+            font-size:14px;
+            font-weight:bold;
+            padding:6px;
+            border-radius:5px;
+        """)
+
+
+            
+    def _update_warning_visibility(self):
+        if getattr(self, "detect_paused", False):
+            if not self.warning_widget.isVisible():
+                self.warning_widget.show()
+        else:
+            self._hide_continue_warning()
+
+    def _on_toggle_expand(self, checked: bool):
+        if checked:
+            pwd, ok = QtWidgets.QInputDialog.getText(
+                self,
+                "Authorization Required",
+                "Enter password to expand controls:",
+                QtWidgets.QLineEdit.Password
+            )
+
+        
+            if not ok or pwd != "123456":
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Access Denied",
+                    "Incorrect password."
+                )
+                self.expand_btn.blockSignals(True)
+                self.expand_btn.setChecked(False)
+                self.expand_btn.blockSignals(False)
+                return
+
+       
+        if self.splitter.count() > 1:
+            self.splitter.widget(1).setVisible(checked)
+
+        self.expand_btn.setText(
+            "Collapse Controls" if checked else "Expand Controls"
+        )
+
+    def on_images_toggled(self, checked: bool):
+        self.thumbs.setVisible(checked)
+        self.images_btn.setText("Back" if checked else "Images")
+
+    def _start_continue_countdown(self, seconds=1):
+        self._continue_countdown = seconds
+        self.continue_btn.setText(f"Continue ({self._continue_countdown})")
+        self.continue_btn.setEnabled(False)
+        self._continue_countdown_timer.start()
+        self._update_warning_visibility()
+
+    def _on_continue_countdown(self):
+        self._continue_countdown -= 1
+        if self._continue_countdown <= 0:
+            self._continue_countdown_timer.stop()
+            self._load_model()
+            if self._saved_ref_box1 and getattr(self, "detector", None):
+                self.detector.set_reference_box(self._saved_ref_box1)
+            self.detect_paused = False
+            self.detect_frame_snapped = False
+            self.continue_btn.setText(self._continue_btn_text)
+            self.continue_btn.setEnabled(False)
+            self._hide_continue_warning()
+            self._update_warning_visibility()
+        else:
+            self.continue_btn.setText(f"Continue ({self._continue_countdown})")
+            self._update_warning_visibility()
+
+    def _on_continue(self):
+        try:
+            if getattr(self, "_violation_popup", None) is not None:
+                self._violation_popup.close()
+                self._violation_popup = None
+        except Exception:
+            pass
+
+        if getattr(self, "detector", None) is None and self.detect_paused:
+            if not self._continue_countdown_timer.isActive():
+                self._start_continue_countdown(CONTINUE_COUNTDOWN_SECONDS)
+        click_button()
+        self._hide_continue_warning()
+        self._update_warning_visibility()
+
+    def _stop_allowed_now(self) -> bool:
+        try:
+            raw_fg = checkfront.get_foreground_window_info()
+            fg = _coerce_to_str(raw_fg)
+            return _is_app_or_mapper(fg)
+        except Exception:
+            return False
+
+    def _on_stop_hotkey(self):
+        try:
+            raw_fg = checkfront.get_foreground_window_info()
+            fg = _coerce_to_str(raw_fg)
+            if _is_app_or_mapper(fg):
+                logging.info("✅ Foreground accepted -> STOP triggered")
+                self._on_stop()
+            else:
+                logging.info("ℹ️ STOP ignored. Foreground: %r", fg)
+        except Exception as e:
+            logging.exception("STOP hotkey error: %s", e)
+
+    def _on_fullscreen_key_press(self, event):
+        if event.key() == Qt.Key_Escape and self.fullscreen_window:
+            self.fullscreen_window.close()
+        elif event.key() == Qt.Key_S:
+            self._on_stop_hotkey()
+        else:
+            QtWidgets.QDialog.keyPressEvent(self.fullscreen_window, event)
+
+    def _restore_video_to_main(self):
+        if self.fullscreen_window:
+            lf_layout = self.splitter.widget(0).layout()
+            lf_layout.insertWidget(1, self.video_lbl)
+            self.video_lbl.setScaledContents(False)
+            self.video_lbl.setAlignment(Qt.AlignCenter)
+            self.video_lbl.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+            self.fullscreen_window = None
+            self.is_fullscreen = False
+            if self._last_display_frame is not None:
+                self._show_frame(self._last_display_frame)
+
+    def _on_fullscreen_closed(self, event):
+        self._restore_video_to_main()
+        event.accept()
+
+    def _toggle_video_fullscreen(self):
+        if not self.is_fullscreen:
+            self.fullscreen_window = QtWidgets.QDialog(self, flags=Qt.Window)
+            self.fullscreen_window.setWindowTitle(f"Inking_Detection_System_{TINK_ID} — Live Stream Fullscreen")
+            self.fullscreen_window.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
+            self.fullscreen_window.showFullScreen()
+
+            layout = QtWidgets.QVBoxLayout(self.fullscreen_window)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(0)
+
+            self.video_lbl.setScaledContents(False)
+            self.video_lbl.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+            self.video_lbl.setAlignment(QtCore.Qt.AlignCenter)
+            layout.addWidget(self.video_lbl, stretch=1)
+
+            self.fullscreen_window.keyPressEvent = self._on_fullscreen_key_press
+            self.fullscreen_window.closeEvent = self._on_fullscreen_closed
+
+            self.is_fullscreen = True
+        else:
+            if self.fullscreen_window:
+                self.fullscreen_window.close()
+
+    def _on_escape(self):
+        try:
+            if self.is_fullscreen and self.fullscreen_window:
+                self.fullscreen_window.close()
+                return
+
+            if self.ref_draw_mode or self._rb_active:
+                self._cancel_ref_draw()
+                if self._last_display_frame is not None:
+                    self._show_frame(self._last_display_frame)
+                QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(40, 60)), "Cancelled drawing")
+                return
+
+            if self.ref_edit_mode:
+                self._exit_ref_edit_mode()
+                if self._last_display_frame is not None:
+                    self._show_frame(self._last_display_frame)
+                QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(40, 60)), "Exited edit mode")
+                return
+
+            if getattr(self, "_violation_popup", None) is not None:
+                try:
+                    self._violation_popup.close()
+                except Exception:
+                    pass
+                self._violation_popup = None
+                return
+
+            self._reset_zoom()
+        except Exception as e:
+            logging.exception("ESC handler failed: %s", e)
+
+    def _cancel_ref_draw(self):
+        try:
+            self.rubberband.hide()
+        except Exception:
+            pass
+        self._rb_active = False
+        self.ref_draw_mode = False
+        self._rb_origin_local_pos = None
+        self.video_lbl.setCursor(Qt.ArrowCursor)
+        self._wheel_cooldown_until = time.time() + 0.3
+        self._hide_prev_grid = False
+    
+    def _state_init(self):
+        self.modes = ["detect"]
+        self.frame_count = 0
+        self.last_fps_time = time.time()
+
+        self.detect_paused = False
+        self.detect_frame_snapped = False
+
+        self.last_bad_inking = 0
+
+    def _create_worker(self):
+        self._destroy_worker()
+        if getattr(self, "detector", None) is None:
+            return
+        self.worker_thread = QtCore.QThread(self)
+        self.worker = DetectionWorker(self.detector)
+        self.worker.moveToThread(self.worker_thread)
+        self.worker_thread.start()
+        self.worker.result_ready.connect(self._on_worker_result)
+        self.worker.idle.connect(self._on_worker_idle)
+        self.worker_busy = False
+        self._worker_invoke = lambda frame, var: QtCore.QMetaObject.invokeMethod(
+            self.worker,
+            "run_once",
+            QtCore.Qt.QueuedConnection,
+            QtCore.Q_ARG(object, frame),
+            QtCore.Q_ARG(float, float(var))
+        )
+
+    def _destroy_worker(self):
+        self.worker_busy = False
+        if self.worker_thread is not None:
+            try:
+                self.worker_thread.quit()
+                self.worker_thread.wait(1000)
+            except Exception:
+                pass
+        self.worker_thread = None
+        self.worker = None
+
+    def _enqueue_detection(self, frame, variance, frame_id=None):
+        if self.worker is None or self.worker_busy or self.detector is None:
+            return
+
+        self.worker_busy = True
+
+        logging.info(
+            "[DETECT] Enqueue frame | frame_id=%s | motion=%s",
+            frame_id, self.motion_state
+        )
+
+        self.detector.set_thresholds(
+            conf_threshold=float(self.conf_spin.value()),
+            area_threshold=float(self.area_spin.value()),
+            blur_threshold=float(self.blur_spin.value())
+        )
+
+        self._worker_invoke(frame.copy(), variance)
+
+    def _ensure_thumbs_visible(self):
+        return
+
+    def _add_thumb(self, img, label):
+        self._ensure_thumbs_visible()
+        self.thumbs.add_thumbnail(img, label)
+
+    def _draw_centered_grid(self, img, ref1_box):
+        if img is None or ref1_box is None:
+            return
+      
+        cells, _ = _grid_cells_from_ref(
+            ref1_box,
+            img.shape[:2],
+            only_full=True
+        )
+
+        WHITE = (255, 255, 255)  
+
+        for (x1, y1, x2, y2) in cells:
+            cv2.rectangle(
+                img,
+                (x1, y1),
+                (x2, y2),
+                WHITE,
+                1
+            )
+
+    def _draw_ref2_projected_boxes(self, img, ref1_box, ref2_box):
+        if img is None or ref1_box is None or ref2_box is None:
+            return
+        pairs = project_ref2_boxes_over_grid(ref1_box, ref2_box, img.shape[:2])
+        for (proj_box, _cell_box) in pairs:
+            (x1, y1, x2, y2) = proj_box
+            cv2.rectangle(img, (x1, y1), (x2, y2), self.COLOR_REF2_PROJ, self.BOX_THICK)
+
+    def _draw_ref1_box(self, img, ref1_box):
+        if img is None or ref1_box is None:
+            return
+        x1, y1, x2, y2 = map(int, ref1_box)
+        cv2.rectangle(img, (x1, y1), (x2, y2), self.COLOR_REF1, self.BOX_THICK)
+
+    def _draw_ref2_box(self, img, ref2_box):
+       
+        if img is None or ref2_box is None:
+            return
+        x1, y1, x2, y2 = map(int, ref2_box)
+        cv2.rectangle(img, (x1, y1), (x2, y2), self.COLOR_REF2, self.BOX_THICK)
+
+    def _draw_edit_handles(self, img, box, color=(0, 255, 255)):
+        return 
+
+    def _draw_handles_if_needed(self, img):
+        try:
+            if not self.grid_check.isChecked():
+                return
+            if (self._saved_ref_box1 is not None) and (self._hover_target == 1 or (self.ref_edit_mode and self.ref_edit_target == 1)):
+                self._draw_edit_handles(img, self._saved_ref_box1, color=self.COLOR_REF1)
+            if (self._saved_ref_box2 is not None) and (self._hover_target == 2 or (self.ref_edit_mode and self.ref_edit_target == 2)):
+                if not self._hover_is_projected and not self._edit_is_projected:
+                    self._draw_edit_handles(img, self._saved_ref_box2, color=self.COLOR_REF2)
+        except Exception:
+            pass
+
+    def _draw_hint(self, img):
+        if img is None:
+            return
+        msg = None
+        if self._saved_ref_box1 is None:
+            msg = "Draw Ref 1 (Align): drag a box on the video"
+        elif self._saved_ref_box2 is None:
+            msg = "Draw Ref 2 (Die): drag a box on the video"
+        if msg:
+            color = self.COLOR_REF1
+            cv2.putText(img, msg, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 1, cv2.LINE_AA)
+
+    def _save_bad_inking_pair(self, raw_img, annotated_img):
+        try:
+            if annotated_img is None:
+                return (None, None)
+            if not self.ensure_session(prompt_if_needed=False):
+                return (None, None)
+
+            session_dir = utils.CURRENT_SESSION or self.collect_folder
+            if not session_dir or not os.path.isdir(session_dir):
+                return (None, None)
+
+            target_dir = os.path.join(session_dir, "bad_inking")
+            os.makedirs(target_dir, exist_ok=True)
+
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            base = os.path.join(target_dir, ts)
+            suffix = ""
+            idx = 1
+            annotated_path = f"{base}_annotated{suffix}.png"
+
+            while os.path.exists(annotated_path):
+                suffix = f"_{idx}"
+                annotated_path = f"{base}_annotated{suffix}.png"
+                idx += 1
+
+            ok_ann = cv2.imwrite(annotated_path, annotated_img)
+            if ok_ann:
+                logging.info(f"📥 Saved annotated: {annotated_path}")
+                return (None, annotated_path)
+            else:
+                logging.warning("Failed to save annotated image.")
+                return (None, None)
+        except Exception as e:
+            logging.exception(f"Saving bad inking annotated image failed: {e}")
+            return (None, None)
+    
+    def _on_worker_result(self, drawn, detections, ref_box_from_model, raw_frame):
+        try:
+            if self.motion_state != "STOP":
+                logging.info("[WORKER] Result ignored (motion=MOVE)")
+                return
+
+            ref1_for_visual = self._saved_ref_box1 or ref_box_from_model
+            self.ref1_lbl.setText("Ref1: ✅ Set" if ref1_for_visual else "Ref1: Not set")
+            self.ref2_lbl.setText("Ref2: ✅ Set" if self._saved_ref_box2 else "Ref2: Not set")
+
+            img_shape = drawn.shape[:2] if drawn is not None else None
+
+            if ref1_for_visual and self._saved_ref_box2 and img_shape:
+                self._proj_pairs_cache = project_ref2_boxes_over_grid(
+                    ref1_for_visual, self._saved_ref_box2, img_shape
+                )
+            else:
+                self._proj_pairs_cache = []
+
+            filtered_detections = filter_detections_by_class_confidence(
+                detections or [],
+                ink_conf_pct=float(self.conf_spin.value()),
+                shape_conf_pct=float(self.shape_conf_spin.value()),
+            )
+            violations = find_bad_inking_pairs(
+                filtered_detections,
+                ref1_for_visual,
+                self._saved_ref_box2,
+                img_shape,
+                small_min_pct=float(self.small_min_spin.value()),
+                small_max_pct=float(self.small_max_spin.value()),
+                detect_intersect=self.detect_intersect_check.isChecked(),
+                detect_shape=self.detect_shape_check.isChecked(),
+                detect_small=self.detect_small_check.isChecked()
+            )
+
+            has_violation = any(violations.values())
+
+  
+            drawn_final = drawn.copy()
+            drawn_final = apply_red_override(drawn_final, violations, self.ink_masks)
+            drawn_final = self._draw_motion_ball(drawn_final)
+
+            if self.grid_check.isChecked():
+                if ref1_for_visual:
+                    self._draw_centered_grid(drawn_final, ref1_for_visual)
+                    self._draw_ref1_box(drawn_final, ref1_for_visual)
+
+                if self._saved_ref_box2 and ref1_for_visual:
+                    self._draw_ref2_projected_boxes(
+                        drawn_final, ref1_for_visual, self._saved_ref_box2
+                    )
+                    self._draw_ref2_box(drawn_final, self._saved_ref_box2)
+
+            self.last_drawn = drawn_final.copy()
+            self.last_results = (detections, self._saved_ref_box2, violations)
+
+
+            if not has_violation:
+                self._show_frame(drawn_final)
+                return
+
+            logging.warning("🚨 Bad inking detected")
+
+            self._violation_frame = drawn_final.copy()
+
+            now = time.time()
+            cooldown = float(self.badInking_cd.value())
+
+
+            if (now - self.last_bad_inking) >= cooldown:
+                self._save_bad_inking_pair(raw_frame, self._violation_frame)
+                self._add_thumb(self._violation_frame, "bad_inking")
+                self.last_bad_inking = now
+
+            if self.collect_only_check.isChecked():
+                self._show_frame(self._violation_frame)
+                return
+
+            threading.Thread(
+                target=self._send_p_to_mapper,
+                daemon=True
+            ).start()
+
+            self._unload_model()
+            self.detect_paused = True
+            self.detect_frame_snapped = True
+
+            self.warning_lbl.setText(
+                "Bad Inking Detected"
+            )
+            self.continue_btn.setEnabled(False)
+            self._update_warning_visibility()
+
+            self._show_frame(self._violation_frame)
+
+            if self._violation_popup is None:
+                self._violation_popup = ImagePopup(self._violation_frame, self)
+                self._violation_popup.setModal(False)
+                self._violation_popup.show()
+
+        except Exception as e:
+            logging.exception("_on_worker_result failed: %s", e)
+
+    def _resume_detection(self):
+        try:
+            logging.info("🔄 Reloading model after violation")
+
+            self._load_model()
+
+            if self._saved_ref_box1 and self.detector:
+                self.detector.set_reference_box(self._saved_ref_box1)
+
+            self.detect_paused = False
+            self.detect_frame_snapped = False
+
+            self.warning_lbl.setText("")
+            self.continue_btn.setEnabled(False)
+            self._update_warning_visibility()
+
+            logging.info("✅ Detection resumed")
+
+        except Exception as e:
+            logging.exception("Resume detection failed: %s", e)
+
+    def _on_worker_idle(self):
+        self.worker_busy = False
+
+    def _on_update_frame(self):
+        frame = self.camera.get_frame()
+        if frame is None:
+            return
+
+        self.frame_id += 1
+        current_frame_id = self.frame_id
+        frame_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+        new_state = self._detect_motion(frame)
+        just_stopped = (self._prev_motion_state == "MOVE" and new_state == "STOP")
+
+        self.motion_state = new_state
+        self._prev_motion_state = new_state
+
+        if just_stopped:
+            self.last_stop_frame_id = current_frame_id
+            logging.info(
+                "[STOP] Motion stopped | ball=RED | frame_id=%d | ts=%s",
+                current_frame_id, frame_ts
+            )
+
+        self._last_display_frame = frame
+        self._last_frame_shape = frame.shape[:2]
+
+        if self.view_cx is None or self.view_cy is None:
+            h, w = self._last_frame_shape
+            self.view_cx = w / 2.0
+            self.view_cy = h / 2.0
+
+        self.frame_count += 1
+        now_ts = time.time()
+        if now_ts - self.last_fps_time >= 1.0:
+            fps = self.frame_count / (now_ts - self.last_fps_time)
+            self.fps_lbl.setText(f"FPS:{fps:.2f}")
+            self.frame_count = 0
+            self.last_fps_time = now_ts
+
+        h, w = frame.shape[:2]
+        center_x, center_y = w // 2, h // 2
+
+        if self.motion_state == "STOP":
+            self.ball_pos = (center_x, center_y)
+        else:
+            t = time.time()
+            self.ball_pos = (
+                int(center_x + 40 * math.sin(t * 2)),
+                center_y
+            )
+
+        variance, blur_pct = utils.calculate_blur_percentage(frame)
+        self.blur_lbl.setText(f"Blur Score:{variance:.2f} ({blur_pct:.1f}% sharp)")
+
+        if self.detector is None:
+            light = frame.copy()
+
+            ref1_for_visual = self._saved_ref_box1
+            allow_grid_now = self.grid_check.isChecked() and not self._hide_prev_grid
+
+            if ref1_for_visual and self._saved_ref_box2:
+                self._proj_pairs_cache = project_ref2_boxes_over_grid(
+                    ref1_for_visual,
+                    self._saved_ref_box2,
+                    light.shape[:2]
+                )
+            else:
+                self._proj_pairs_cache = []
+
+            if allow_grid_now:
+                if ref1_for_visual is not None:
+                    self._draw_centered_grid(light, ref1_for_visual)
+                    self._draw_ref1_box(light, ref1_for_visual)
+
+                if self._saved_ref_box2 is not None and ref1_for_visual is not None:
+                    self._draw_ref2_projected_boxes(
+                        light, ref1_for_visual, self._saved_ref_box2
+                    )
+                    self._draw_ref2_box(light, self._saved_ref_box2)
+
+                self._draw_handles_if_needed(light)
+
+            if self._saved_ref_box1 is None or self._saved_ref_box2 is None:
+                self._draw_hint(light)
+                self._try_autoload_model()
+
+            self.ref1_lbl.setText("Ref1: ✅ Set" if self._saved_ref_box1 else "Ref1: Not set")
+            self.ref2_lbl.setText("Ref2: ✅ Set" if self._saved_ref_box2 else "Ref2: Not set")
+
+            self._show_frame(light)
+            return
+
+        self.detector.set_thresholds(
+            conf_threshold=float(self.conf_spin.value()),
+            area_threshold=float(self.area_spin.value()),
+            blur_threshold=float(self.blur_spin.value())
+        )
+
+        if not self.detect_paused and just_stopped:
+            self._enqueue_detection(
+                frame,
+                variance,
+                frame_id=current_frame_id
+            )
+
+        light_frame = frame.copy()
+
+        ref1_for_visual = self._saved_ref_box1 or getattr(self.detector, "ref_box", None)
+        allow_grid_now = self.grid_check.isChecked() and not self._hide_prev_grid
+
+
+
+        if ref1_for_visual and self._saved_ref_box2:
+            self._proj_pairs_cache = project_ref2_boxes_over_grid(
+                ref1_for_visual,
+                self._saved_ref_box2,
+                light_frame.shape[:2]
+            )
+        else:
+            self._proj_pairs_cache = []
+
+        if allow_grid_now:
+            if ref1_for_visual is not None:
+                self._draw_centered_grid(light_frame, ref1_for_visual)
+                self._draw_ref1_box(light_frame, ref1_for_visual)
+
+            if self._saved_ref_box2 is not None and ref1_for_visual is not None:
+                self._draw_ref2_projected_boxes(
+                    light_frame, ref1_for_visual, self._saved_ref_box2
+                )
+                self._draw_ref2_box(light_frame, self._saved_ref_box2)
+
+            self._draw_handles_if_needed(light_frame)
+
+        self.ref1_lbl.setText(
+            "Ref1: ✅ Set" if getattr(self.detector, "ref_locked", False) else "Ref1: Not set"
+        )
+        self.ref2_lbl.setText("Ref2: ✅ Set" if self._saved_ref_box2 else "Ref2: Not set")
+
+        self._show_frame(light_frame)
+    
+    def _show_frame(self, np_img):
+        if np_img is None:
+            return
+
+        def _to_bgr_ndarray(x):
+            if isinstance(x, np.ndarray):
+                if x.ndim == 2:
+                    return cv2.cvtColor(x, cv2.COLOR_GRAY2BGR)
+                if x.ndim == 3 and x.shape[2] == 3:
+                    return x
+                if x.ndim == 3 and x.shape[2] == 4:
+                    return cv2.cvtColor(x, cv2.COLOR_BGRA2BGR)
+
+ 
+            w = int(self.video_lbl.width()) or 640
+            h = int(self.video_lbl.height()) or 480
+            return np.zeros((h, w, 3), dtype=np.uint8)
+
+        bgr = _to_bgr_ndarray(np_img)
+
+    
+        if self.ball_pos is not None:
+            color = (0,255,0) if self.motion_state=="MOVE" else (0,0,255)
+            cv2.circle(bgr, self.ball_pos, self.ball_radius, color, -1)
+
+        h, w = bgr.shape[:2]
+
+        if self.view_cx is None or self.view_cy is None:
+            self.view_cx = w / 2.0
+            self.view_cy = h / 2.0
+
+        z = max(1.0, float(self.view_zoom))
+        view_w = int(round(w / z))
+        view_h = int(round(h / z))
+        view_w = max(1, min(w, view_w))
+        view_h = max(1, min(h, view_h))
+
+        cx = float(self.view_cx)
+        cy = float(self.view_cy)
+        half_w = view_w / 2.0
+        half_h = view_h / 2.0
+        cx = max(half_w, min(w - half_w, cx))
+        cy = max(half_h, min(h - half_h, cy))
+
+        x1 = int(round(cx - half_w))
+        y1 = int(round(cy - half_h))
+        x1 = max(0, min(w - view_w, x1))
+        y1 = max(0, min(h - view_h, y1))
+
+        roi = bgr[y1:y1 + view_h, x1:x1 + view_w]
+
+        rgb = cv2.cvtColor(roi, cv2.COLOR_BGR2RGB)
+        rh, rw = rgb.shape[:2]
+        qimg = QtGui.QImage(rgb.data, rw, rh, 3 * rw, QtGui.QImage.Format_RGB888)
+        pix = QtGui.QPixmap.fromImage(qimg)
+
+        label_size = self.video_lbl.size()
+        lw, lh = label_size.width(), label_size.height()
+
+        if not label_size.isEmpty():
+            if FILL_LABEL:
+                s_w = lw / rw if rw > 0 else 1.0
+                s_h = lh / rh if rh > 0 else 1.0
+                s = max(s_w, s_h)
+                scaled_w = max(1, int(round(rw * s)))
+                scaled_h = max(1, int(round(rh * s)))
+
+                scaled_pixmap = pix.scaled(
+                    scaled_w, scaled_h,
+                    QtCore.Qt.IgnoreAspectRatio,
+                    QtCore.Qt.SmoothTransformation
+                )
+
+                crop_x = max(0, (scaled_w - lw) // 2)
+                crop_y = max(0, (scaled_h - lh) // 2)
+                cropped = scaled_pixmap.copy(crop_x, crop_y, lw, lh)
+
+                self.video_lbl.setPixmap(cropped)
+
+                self._pixmap_rect = QtCore.QRect(
+                    self.video_lbl.mapToParent(QtCore.QPoint(0, 0)),
+                    QtCore.QSize(lw, lh)
+                )
+
+                self._render_map = {
+                    "mode": "fill",
+                    "s": s,
+                    "scaled_w": scaled_w,
+                    "scaled_h": scaled_h,
+                    "crop_x": crop_x,
+                    "crop_y": crop_y,
+                    "label_w": lw,
+                    "label_h": lh
+                }
+
+            else:
+                scaled_pixmap = pix.scaled(
+                    label_size,
+                    QtCore.Qt.KeepAspectRatio,
+                    QtCore.Qt.SmoothTransformation
+                )
+                self.video_lbl.setPixmap(scaled_pixmap)
+
+                pw, ph = scaled_pixmap.width(), scaled_pixmap.height()
+                ox = (lw - pw) // 2
+                oy = (lh - ph) // 2
+
+                self._pixmap_rect = QtCore.QRect(
+                    self.video_lbl.mapToParent(QtCore.QPoint(0, 0)) + QtCore.QPoint(ox, oy),
+                    QtCore.QSize(pw, ph)
+                )
+
+                self._render_map = {
+                    "mode": "fit",
+                    "pw": pw,
+                    "ph": ph,
+                    "ox": ox,
+                    "oy": oy,
+                    "label_w": lw,
+                    "label_h": lh
+                }
+        else:
+            self.video_lbl.setPixmap(pix)
+            gp = self.video_lbl.mapToParent(QtCore.QPoint(0, 0))
+            self._pixmap_rect = QtCore.QRect(gp, self.video_lbl.size())
+            self._render_map = None
+
+        self._view_roi = (x1, y1, view_w, view_h)
+        self.view_cx = cx
+        self.view_cy = cy
+        self._last_frame_shape = (h, w)
+
+        if self._rb_active:
+            self.rubberband.raise_()
+
+    def _draw_motion_ball(self, img):
+        if img is None or self.ball_pos is None:
+            return img
+
+        color = (0, 255, 0) if self.motion_state == "MOVE" else (0, 0, 255)
+        cv2.circle(img, self.ball_pos, self.ball_radius, color, -1)
+        return img
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if getattr(self, "_last_display_frame", None) is not None:
+            try:
+                self._show_frame(self._last_display_frame)
+            except Exception:
+                pass
+
+    def _reset_zoom(self):
+        self.view_zoom = 1.0
+        if self._last_frame_shape:
+            h, w = self._last_frame_shape
+            self.view_cx = w / 2.0
+            self.view_cy = h / 2.0
+        if self._last_display_frame is not None:
+            self._show_frame(self._last_display_frame)
+
+    def _bump_zoom(self, factor: float):
+        if time.time() < getattr(self, "_wheel_cooldown_until", 0.0):
+            return
+        old_zoom = self.view_zoom
+        new_zoom = float(old_zoom) * float(factor)
+        new_zoom = max(1.0, min(20.0, new_zoom))
+        self.view_zoom = new_zoom
+        if self._last_display_frame is not None:
+            self._show_frame(self._last_display_frame)
+
+    def _pan_by_pixels(self, dx_pixels: float, dy_pixels: float):
+        if self._last_frame_shape is None:
+            return
+        h, w = self._last_frame_shape
+        z = max(1.0, self.view_zoom)
+        view_w = w / z
+        view_h = h / z
+        half_w = view_w / 2.0
+        half_h = view_h / 2.0
+
+        cx = (self.view_cx or (w / 2.0)) - dx_pixels
+        cy = (self.view_cy or (h / 2.0)) - dy_pixels
+
+        cx = max(half_w, min(w - half_w, cx))
+        cy = max(half_h, min(h - half_h, cy))
+
+        self.view_cx = cx
+        self.view_cy = cy
+
+    def _get_ref_box(self, target):
+        return self._saved_ref_box1 if target == 1 else self._saved_ref_box2
+
+    def _set_ref_box(self, target, box):
+        if box is None:
+            return
+        if target == 1:
+            self._saved_ref_box1 = box
+            if getattr(self, "detector", None):
+                self.detector.set_reference_box(self._saved_ref_box1)
+        else:
+            self._saved_ref_box2 = box
+
+    def _hit_test_handle(self, box, img_pt):
+        if box is None or img_pt is None:
+            return None
+        x1, y1, x2, y2 = map(int, box)
+        px, py = img_pt
+        hs = self.HANDLE_SZ
+        handles = {
+            'nw': (x1, y1),
+            'ne': (x2, y1),
+            'sw': (x1, y2),
+            'se': (x2, y2),
+            'n': ((x1 + x2) // 2, y1),
+            's': ((x1 + x2) // 2, y2),
+            'w': (x1, (y1 + y2) // 2),
+            'e': (x2, (y1 + y2) // 2)
+        }
+        for name, (hx, hy) in handles.items():
+            if abs(px - hx) <= hs and abs(py - hy) <= hs:
+                return name
+        if x1 <= px <= x2 and y1 <= py <= y2:
+            return 'move'
+        return None
+
+    def _cursor_for_handle(self, handle):
+        mapping = {
+            'n': Qt.SizeVerCursor, 's': Qt.SizeVerCursor,
+            'e': Qt.SizeHorCursor, 'w': Qt.SizeHorCursor,
+            'ne': Qt.SizeBDiagCursor, 'sw': Qt.SizeBDiagCursor,
+            'nw': Qt.SizeFDiagCursor, 'se': Qt.SizeFDiagCursor,
+            'move': Qt.SizeAllCursor
+        }
+        return mapping.get(handle, Qt.ArrowCursor)
+
+    def _point_in_box(self, pt, box, margin=0):
+        if pt is None or box is None:
+            return False
+        x, y = pt
+        x1, y1, x2, y2 = map(int, box)
+        return (x1 - margin) <= x <= (x2 + margin) and (y1 - margin) <= y <= (y2 + margin)
+
+    def _hit_test_ref_or_projection(self, img_pt):
+        if img_pt is None:
+            return (None, None, False, None, None)
+
+        if self._proj_pairs_cache:
+            for (proj_box, cell_box) in self._proj_pairs_cache:
+                if self._point_in_box(img_pt, proj_box, margin=0):
+                    handle = self._hit_test_handle(proj_box, img_pt)
+                    if handle is not None:
+                        return (2, handle, True, proj_box, cell_box)
+
+        if self._saved_ref_box2 is not None and self._point_in_box(img_pt, self._saved_ref_box2, margin=0):
+            h2 = self._hit_test_handle(self._saved_ref_box2, img_pt)
+            if h2 is not None:
+                return (2, h2, False, None, None)
+
+        if self._saved_ref_box1 is not None and self._point_in_box(img_pt, self._saved_ref_box1, margin=0):
+            h1 = self._hit_test_handle(self._saved_ref_box1, img_pt)
+            if h1 is not None:
+                return (1, h1, False, None, None)
+
+        return (None, None, False, None, None)
+
+    def _clear_reference1(self):
+        self._saved_ref_box1 = None
+        if getattr(self, "detector", None):
+            self.detector.clear_reference()
+        self.ref1_lbl.setText("Ref1: Not set")
+        self._clear_reference2()
+
+    def _clear_reference2(self):
+        self._saved_ref_box2 = None
+        self._proj_pairs_cache = []
+        self.ref2_lbl.setText("Ref2: Not set")
+
+    def _try_autoload_model(self):
+        if self.detector is None and self._saved_ref_box1 is not None and self._saved_ref_box2 is not None and not self.detect_paused:
+            self._load_model()
+            if self.detector is not None:
+                self.detector.set_reference_box(self._saved_ref_box1)
+                self.mode_lbl.setText(f"Mode: Detection")
+
+    def _project_box_from_cell_and_deltas(self, cell_box, deltas):
+        (cx1, cy1, cx2, cy2) = cell_box
+        x1 = int(round(cx1 + deltas["left"]))
+        y1 = int(round(cy1 + deltas["top"]))
+        x2 = int(round(cx2 + deltas["right"]))
+        y2 = int(round(cy2 + deltas["bottom"]))
+        return (x1, y1, x2, y2)
+
+    def _current_deltas(self):
+        if self._saved_ref_box1 is None or self._saved_ref_box2 is None:
+            return None
+        return compute_alignment_deltas(self._saved_ref_box1, self._saved_ref_box2)
+
+    def eventFilter(self, obj, event):
+        if obj is self.video_lbl:
+            et = event.type()
+
+            if et == QtCore.QEvent.KeyPress and event.key() == Qt.Key_Escape:
+                self._on_escape()
+                return True
+
+            if et == QtCore.QEvent.MouseMove:
+                self._hover_label_pos = event.pos()
+                self._hover_img_pt = self._label_local_to_image_xy(event.pos())
+
+            if et == QtCore.QEvent.KeyPress and event.key() == Qt.Key_G:
+                self.grid_check.toggle()
+                return True
+
+            if et == QtCore.QEvent.KeyPress and event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+                img_pt = self._hover_img_pt
+                tgt, _h, is_proj, proj_box, cell_box = self._hit_test_ref_or_projection(img_pt)
+                if tgt == 2:
+                    self._clear_reference2()
+                    QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(40, 60)), "Cleared ALL Ref 2")
+                    if self._last_display_frame is not None:
+                        self._show_frame(self._last_display_frame)
+                    return True
+                elif tgt == 1:
+                    self._clear_reference1()
+                    QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(40, 60)), "Cleared Ref 1 and ALL Ref 2")
+                    if self._last_display_frame is not None:
+                        self._show_frame(self._last_display_frame)
+                    return True
+                return False
+
+            if not self.ref_draw_mode:
+                if et == QtCore.QEvent.MouseMove:
+                    img_pt = self._hover_img_pt
+                    if self.ref_edit_mode and self._edit_active:
+                        self._apply_edit_at(img_pt)
+                        if self._last_display_frame is not None:
+                            self._show_frame(self._last_display_frame)
+                        return True
+
+                    if self.grid_check.isChecked():
+                        tgt, handle, is_proj, proj_box, cell_box = self._hit_test_ref_or_projection(img_pt)
+                        self._hover_target, self._hover_handle = tgt, handle
+                        self._hover_is_projected = bool(is_proj)
+                        self._hover_proj_cell = cell_box if is_proj else None
+                        self._hover_proj_box = proj_box if is_proj else None
+
+                        if handle is not None:
+                            self.video_lbl.setCursor(self._cursor_for_handle(handle))
+                        else:
+                            if not self._dragging:
+                                self.video_lbl.setCursor(Qt.ArrowCursor)
+                    else:
+                        if not self._dragging:
+                            self.video_lbl.setCursor(Qt.ArrowCursor)
+
+                if et == QtCore.QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+                    img_pt = self._label_local_to_image_xy(event.pos())
+
+                    if not self.grid_check.isChecked():
+                        self._dragging = True
+                        self._last_mouse_pos = event.pos()
+                        self.video_lbl.setCursor(Qt.ClosedHandCursor)
+                        return True
+
+                    tgt, handle, is_proj, proj_box, cell_box = self._hit_test_ref_or_projection(img_pt)
+
+                    RESIZE_HANDLES = {'n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'}
+
+                    if (self._saved_ref_box1 is None) or (self._saved_ref_box2 is None):
+                        self.ref_draw_mode = True
+                        self.ref_draw_target = 1 if (self._saved_ref_box1 is None) else 2
+                        if self.ref_draw_target == 2 and handle in RESIZE_HANDLES and tgt == 1:
+                            self.ref_draw_mode = False
+                            self.ref_edit_mode = True
+                            self.ref_edit_target = 1
+                            self._hide_prev_grid = False
+                            self._edit_active = True
+                            self._edit_handle = handle
+                            self._edit_last_img_pt = img_pt
+                            self._edit_start_box = self._get_ref_box(self.ref_edit_target)
+                            self._edit_is_projected = False
+                            return True
+
+                        self._rb_origin_local_pos = event.pos()
+                        self._rb_active = True
+                        self.rubberband.setGeometry(QtCore.QRect(self._rb_origin_local_pos, QtCore.QSize()))
+                        self.rubberband.show()
+                        if self.ref_draw_target == 1:
+                            self._hide_prev_grid = True
+                        return True
+
+                    if handle is not None and tgt in (1, 2):
+                        self.ref_edit_mode = True
+                        self.ref_edit_target = int(tgt)
+                        self._hide_prev_grid = False
+                        self._edit_active = True
+                        self._edit_handle = handle
+                        self._edit_last_img_pt = img_pt
+                        self._edit_start_box = self._get_ref_box(self.ref_edit_target)
+                        self._edit_is_projected = bool(is_proj)
+                        if is_proj and proj_box and cell_box and self.ref_edit_target == 2:
+                            self._edit_start_proj_box = proj_box
+                            self._edit_cell_box = cell_box
+                        else:
+                            self._edit_start_proj_box = None
+                            self._edit_cell_box = None
+                        return True
+
+                    self._dragging = True
+                    self._last_mouse_pos = event.pos()
+                    self.video_lbl.setCursor(Qt.ClosedHandCursor)
+                    return True
+
+                if et == QtCore.QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+                    if self.ref_edit_mode and self._edit_active:
+                        self._edit_active = False
+                        self._edit_handle = None
+                        self._edit_last_img_pt = None
+                        self._edit_start_box = None
+                        self._edit_start_proj_box = None
+                        self._edit_cell_box = None
+                        self._edit_is_projected = False
+                        self._hide_prev_grid = False
+                        self._wheel_cooldown_until = time.time() + 0.5
+                        self._try_autoload_model()
+                        return True
+                    self._dragging = False
+                    self._last_mouse_pos = None
+                    if self._hover_handle and self.grid_check.isChecked():
+                        self.video_lbl.setCursor(self._cursor_for_handle(self._hover_handle))
+                    else:
+                        self.video_lbl.setCursor(Qt.ArrowCursor)
+                    return True
+
+                if et == QtCore.QEvent.MouseButtonPress and event.button() == Qt.RightButton:
+                    if self.ref_edit_mode:
+                        self._exit_ref_edit_mode()
+                        self._wheel_cooldown_until = time.time() + 0.5
+                        return True
+
+            if self.ref_draw_mode:
+                if et == QtCore.QEvent.MouseButtonPress:
+                    if event.button() == Qt.LeftButton:
+                        self._rb_origin_local_pos = event.pos()
+                        self._rb_active = True
+                        self.rubberband.setGeometry(QtCore.QRect(self._rb_origin_local_pos, QtCore.QSize()))
+                        self.rubberband.show()
+                        if self.ref_draw_target == 1:
+                            self._hide_prev_grid = True
+                        return True
+                    elif event.button() == Qt.RightButton:
+                        self.rubberband.hide()
+                        self._rb_active = False
+                        self.ref_draw_mode = False
+                        self.video_lbl.setCursor(Qt.ArrowCursor)
+                        self._wheel_cooldown_until = time.time() + 0.5
+                        self._hide_prev_grid = False
+                        return True
+
+                if et == QtCore.QEvent.MouseMove and self._rb_active and self._rb_origin_local_pos is not None:
+                    rect = QtCore.QRect(self._rb_origin_local_pos, event.pos()).normalized()
+                    self.rubberband.setGeometry(rect)
+                    return True
+
+                if et == QtCore.QEvent.MouseButtonRelease and event.button() == Qt.LeftButton and self._rb_active:
+                    rb_rect_local = QtCore.QRect(self._rb_origin_local_pos, event.pos()).normalized()
+                    self.rubberband.hide()
+                    self._rb_active = False
+                    self.ref_draw_mode = False
+                    self.video_lbl.setCursor(Qt.ArrowCursor)
+
+                    p1_img = self._label_local_to_image_xy(rb_rect_local.topLeft())
+                    p2_img = self._label_local_to_image_xy(rb_rect_local.bottomRight())
+
+                    if p1_img and p2_img:
+                        x1, y1 = p1_img
+                        x2, y2 = p2_img
+                        if (abs(x2 - x1) >= 4) and (abs(y2 - y1) >= 4):
+                            box = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+                            if self.ref_draw_target == 1:
+                                self._saved_ref_box1 = box
+                                if getattr(self, "detector", None):
+                                    ok = self.detector.set_reference_box(self._saved_ref_box1)
+                                    if ok:
+                                        self.ref1_lbl.setText("Ref1: ✅ Set")
+                                else:
+                                    self.ref1_lbl.setText("Ref1: ✅ Set")
+                            else:
+                            
+                                box = snap_ref2_to_ref1_grid(
+                                    self._saved_ref_box1,
+                                    box,
+                                    self._last_frame_shape
+                                )
+
+                                self._saved_ref_box2 = box
+                                self.ref2_lbl.setText("Ref2: ✅ Set")
+
+                            self._try_autoload_model()
+                        else:
+                            QtWidgets.QMessageBox.warning(self, "Reference", "Reference too small. Try again.")
+                    else:
+                        QtWidgets.QMessageBox.warning(self, "Reference", "Please draw inside the video area.")
+
+                    self._wheel_cooldown_until = time.time() + 0.5
+                    self._hide_prev_grid = False
+                    return True
+
+                if et == QtCore.QEvent.Wheel:
+                    if time.time() < getattr(self, "_wheel_cooldown_until", 0.0):
+                        return True
+                    delta = event.angleDelta().y()
+                    if delta > 0:
+                        self._bump_zoom(1.25)
+                    elif delta < 0:
+                        self._bump_zoom(1/1.25)
+                    return True
+
+            if et == QtCore.QEvent.Wheel:
+                if time.time() < getattr(self, "_wheel_cooldown_until", 0.0):
+                    return True
+                delta = event.angleDelta().y()
+                if delta > 0:
+                    self._bump_zoom(1.25)
+                elif delta < 0:
+                    self._bump_zoom(1/1.25)
+                return True
+
+            if et == QtCore.QEvent.MouseMove:
+                if self._dragging and self._last_mouse_pos is not None and self._last_frame_shape is not None and not (self.ref_edit_mode and self._edit_active):
+                    current_pos = event.pos()
+                    dx = current_pos.x() - self._last_mouse_pos.x()
+                    dy = current_pos.y() - self._last_mouse_pos.y()
+                    self._last_mouse_pos = current_pos
+
+                    h, w = self._last_frame_shape
+                    z = max(1.0, self.view_zoom)
+                    view_w = w / z
+                    view_h = h / z
+
+                    label_w = max(1, self.video_lbl.width())
+                    label_h = max(1, self.video_lbl.height())
+                    s = min(label_w / view_w, label_h / view_h)
+
+                    if s > 0:
+                        self._pan_by_pixels(dx / s, dy / s)
+                        if self._last_display_frame is not None:
+                            self._show_frame(self._last_display_frame)
+                    return True
+
+            if et == QtCore.QEvent.MouseButtonRelease:
+                if event.button() == Qt.LeftButton:
+                    self._dragging = False
+                    self._last_mouse_pos = None
+                    if self._hover_handle and self.grid_check.isChecked():
+                        self.video_lbl.setCursor(self._cursor_for_handle(self._hover_handle))
+                    else:
+                        self.video_lbl.setCursor(Qt.ArrowCursor)
+                    return True
+
+            if et == QtCore.QEvent.Leave:
+                self._dragging = False
+                self._last_mouse_pos = None
+                self.video_lbl.setCursor(Qt.ArrowCursor)
+
+            if et == QtCore.QEvent.KeyPress:
+                key = event.key()
+                if key in (Qt.Key_Plus, Qt.Key_Equal):
+                    self._bump_zoom(1.25)
+                    return True
+                if key in (Qt.Key_Minus, Qt.Key_Underscore):
+                    self._bump_zoom(1/1.25)
+                    return True
+                if key in (Qt.Key_0, Qt.Key_Insert):
+                    self._reset_zoom()
+                    return True
+
+        return super().eventFilter(obj, event)
+
+    def _apply_edit_at(self, img_pt):
+        if not (self._edit_active and img_pt and self._edit_handle):
+            return
+        if self._last_frame_shape is None:
+            return
+
+        H, W = self._last_frame_shape
+        min_size = 4
+
+        if self._edit_is_projected and self.ref_edit_target == 2 and self._edit_cell_box is not None:
+            deltas = self._current_deltas()
+            if deltas is None:
+                return
+            (cx1, cy1, cx2, cy2) = self._edit_cell_box
+
+            cur_proj = self._project_box_from_cell_and_deltas(self._edit_cell_box, deltas)
+            x1, y1, x2, y2 = map(int, cur_proj)
+
+            px, py = img_pt
+
+            if self._edit_handle == 'move' and self._edit_last_img_pt:
+                dx = px - self._edit_last_img_pt[0]
+                dy = py - self._edit_last_img_pt[1]
+                nx1 = max(0, min(W - 1, x1 + dx))
+                ny1 = max(0, min(H - 1, y1 + dy))
+                nx2 = max(0, min(W,   x2 + dx))
+                ny2 = max(0, min(H,   y2 + dy))
+                w = nx2 - nx1; h = ny2 - ny1
+                if w < min_size or h < min_size:
+                    return
+                new_proj = (nx1, ny1, nx2, ny2)
+                self._edit_last_img_pt = (px, py)
+            else:
+                nx1, ny1, nx2, ny2 = x1, y1, x2, y2
+                if 'n' in self._edit_handle:
+                    ny1 = max(0, min(py, ny2 - min_size))
+                if 's' in self._edit_handle:
+                    ny2 = min(H, max(py, ny1 + min_size))
+                if 'w' in self._edit_handle:
+                    nx1 = max(0, min(px, nx2 - min_size))
+                if 'e' in self._edit_handle:
+                    nx2 = min(W, max(px, nx1 + min_size))
+                new_proj = (nx1, ny1, nx2, ny2)
+
+            new_left   = new_proj[0] - cx1
+            new_top    = new_proj[1] - cy1
+            new_right  = new_proj[2] - cx2
+            new_bottom = new_proj[3] - cy2
+
+            if self._saved_ref_box1 is None:
+                return
+            r1x1, r1y1, r1x2, r1y2 = map(int, self._saved_ref_box1)
+            new_ref2 = (
+                int(round(r1x1 + new_left)),
+                int(round(r1y1 + new_top)),
+                int(round(r1x2 + new_right)),
+                int(round(r1y2 + new_bottom))
+            )
+            nr1, nr2, nr3, nr4 = new_ref2
+            nr1 = max(0, min(W - 1, nr1))
+            nr2 = max(0, min(H - 1, nr2))
+            nr3 = max(0, min(W, nr3))
+            nr4 = max(0, min(H, nr4))
+            if (nr3 - nr1) >= min_size and (nr4 - nr2) >= min_size:
+                self._set_ref_box(2, (nr1, nr2, nr3, nr4))
+            return
+
+        x1, y1, x2, y2 = map(int, self._get_ref_box(self.ref_edit_target))
+        px, py = img_pt
+
+        if self._edit_handle == 'move' and self._edit_last_img_pt:
+            dx = px - self._edit_last_img_pt[0]
+            dy = py - self._edit_last_img_pt[1]
+            nx1 = max(0, min(W - 1, x1 + dx))
+            ny1 = max(0, min(H - 1, y1 + dy))
+            nx2 = max(0, min(W,   x2 + dx))
+            ny2 = max(0, min(H,   y2 + dy))
+            w = nx2 - nx1; h = ny2 - ny1
+            if w < min_size or h < min_size:
+                return
+            self._set_ref_box(self.ref_edit_target, (nx1, ny1, nx2, ny2))
+            self._edit_last_img_pt = img_pt
+            return
+        else:
+            nx1, ny1, nx2, ny2 = x1, y1, x2, y2
+            if 'n' in self._edit_handle:
+                ny1 = max(0, min(py, ny2 - min_size))
+            if 's' in self._edit_handle:
+                ny2 = min(H, max(py, ny1 + min_size))
+            if 'w' in self._edit_handle:
+                nx1 = max(0, min(px, nx2 - min_size))
+            if 'e' in self._edit_handle:
+                nx2 = min(W, max(px, nx1 + min_size))
+            if (nx2 - nx1) >= min_size and (ny2 - ny1) >= min_size:
+                self._set_ref_box(self.ref_edit_target, (nx1, ny1, nx2, ny2))
+            return
+
+    def _on_start(self):
+        try:
+            self._unload_model()  # detection OFF
+            self._clear_reference1()
+
+            self.detect_paused = False
+            self.detect_frame_snapped = False
+            self._update_warning_visibility()
+
+            utils.CURRENT_SESSION = None
+            self.collect_folder = None
+            self.session_info = None
+            self._update_info_labels()
+
+            ok = self.ensure_session(prompt_if_needed=True)
+            if ok:
+                self.mode_lbl.setText("Mode: Standby (draw Ref1, then Ref2)")
+
+            
+                write_detection_state(utils.CURRENT_SESSION, "OFF")
+
+            else:
+                QtWidgets.QMessageBox.information(
+                    self, "Info", "New data insertion cancelled."
+                )
+
+        except Exception as e:
+            logging.exception("Start button failed: %s", e)
+            QtWidgets.QMessageBox.critical(self, "Error", f"Start failed:\n{e}")
+
+    def _on_ref_button(self):
+        try:
+            self._unload_model()
+
+            self._clear_reference1()  
+            self.mode_lbl.setText("Mode: Set Ref1 (Align), then Ref2 (Die)")
+
+            self.ref_draw_mode = True
+            self.ref_draw_target = 1
+            self._hide_prev_grid = True
+            self.video_lbl.setCursor(Qt.CrossCursor)
+            QtWidgets.QToolTip.showText(self.mapToGlobal(QtCore.QPoint(40, 60)),
+                                        "Draw Ref1 (Align) on the live video.")
+        except Exception as e:
+            logging.exception("Ref button failed: %s", e)
+            QtWidgets.QMessageBox.critical(self, "Error", f"Ref setup failed:\n{e}")
+
+    def _on_stop(self):
+        self._unload_model()
+        utils.CURRENT_SESSION = None
+        self.collect_folder = None
+        self.session_info = None
+
+        self._clear_reference1()  
+
+        self.mode_lbl.setText("Mode: Standby (draw Ref1, then Ref2)")
+        self.continue_btn.setEnabled(False)
+        self.continue_btn.setText(self._continue_btn_text)
+        self.detect_paused = False
+        self.detect_frame_snapped = False
+        self._update_warning_visibility()
+
+        self._exit_ref_edit_mode()
+        self.ref_draw_mode = False
+        self._rb_active = False
+        self.rubberband.hide()
+        self._hide_prev_grid = False
+
+        if getattr(self, "_violation_popup", None) is not None:
+            try:
+                self._violation_popup.close()
+            except Exception:
+                pass
+            self._violation_popup = None
+
+        self.last_drawn = None
+        self.last_results = None
+
+        if self._continue_countdown_timer.isActive():
+            self._continue_countdown_timer.stop()
+
+        self._send_p_to_mapper()
+
+        self._update_info_labels()  
+
+    def _update_info_labels(self):
+        if self.session_info and isinstance(self.session_info, dict):
+            mask_set = self.session_info.get("mask_set") or "-"
+            part_id = self.session_info.get("part_id") or "-"
+            lot_id = self.session_info.get("lot_id") or "-"
+            session_folder = self.session_info.get("session_folder") or "-"
+            session_name = os.path.basename(session_folder) if isinstance(session_folder, str) else "-"
+            self.info_mask_lbl.setText(f"Mask: {mask_set}")
+            self.info_part_lbl.setText(f"Part: {part_id}")
+            self.info_lot_lbl.setText(f"Lot: {lot_id}")
+            self.info_session_lbl.setText(f"Session: {session_name}")
+        else:
+            self.info_mask_lbl.setText("Mask: -")
+            self.info_part_lbl.setText("Part: -")
+            self.info_lot_lbl.setText("Lot: -")
+            self.info_session_lbl.setText("Session: -")
+
+    def ensure_session(self, prompt_if_needed: bool = True) -> bool:
+        try:
+            if utils.CURRENT_SESSION and isinstance(utils.CURRENT_SESSION, str) and os.path.isdir(utils.CURRENT_SESSION):
+                if self.session_info and not self.session_info.get("session_folder"):
+                    self.session_info["session_folder"] = utils.CURRENT_SESSION
+                self._update_info_labels()
+                return True
+
+            if self.session_info and all(k in self.session_info for k in ("mask_set", "part_id", "lot_id", "lot_folder")):
+                base_folder = self.session_info["lot_folder"]
+                try:
+                    session = utils.start_new_session(base_folder=base_folder)
+                    self.collect_folder = session
+                    self.session_info["session_folder"] = session
+                    self.mode_lbl.setText(f"Mode: Detection | {TINK_ID}")
+                    self._update_info_labels()
+                    return True
+                except Exception as e:
+                    if prompt_if_needed:
+                        QtWidgets.QMessageBox.critical(self, "Session Error", f"Failed to start session:\n{e}")
+                    return False
+
+            if not prompt_if_needed:
+                return False
+
+            dialog = PartLotDialog(self)
+            result = dialog.exec_()
+            if result != QtWidgets.QDialog.Accepted:
+                return False
+
+            mask_set = dialog.mask_set.strip().upper()
+            part_id  = dialog.part_id.strip().upper()
+            lot_id   = dialog.lot_id.strip().upper()
+            if not mask_set or not part_id or not lot_id:
+                QtWidgets.QMessageBox.warning(self, "Missing", "Mask Set, Part ID and Lot ID are required.")
+                return False
+
+            base_folder = RESOLVED["tink_dir"]
+            mask_folder = os.path.join(base_folder, mask_set)
+            part_folder = os.path.join(mask_folder, part_id)
+            lot_folder  = os.path.join(part_folder, lot_id)
+
+            try:
+                os.makedirs(lot_folder, exist_ok=True)
+            except Exception as e:
+                QtWidgets.QMessageBox.critical(self, "Folder Error", f"Failed to create folders:\n{e}")
+                return False
+
+            try:
+                session = utils.start_new_session(base_folder=lot_folder)
+            except Exception as e:
+                QtWidgets.QMessageBox.critical(self, "Session Error", f"Failed to start session:\n{e}")
+                return False
+
+            self.collect_folder = session
+            self.session_info = {
+                "mask_set": mask_set,
+                "part_id": part_id,
+                "lot_id": lot_id,
+                "lot_folder": lot_folder,
+                "session_folder": session
+            }
+
+            self.mode_lbl.setText(f"Mode: Detection | {TINK_ID}")
+            logging.info(f"🟢 Session ready ({TINK_ID}) Mask: {mask_set}, Part: {part_id}, Lot: {lot_id}, Session: {session}")
+            self._update_info_labels()
+            return True
+        except Exception as e:
+            logging.exception("ensure_session failed: %s", e)
+            if prompt_if_needed:
+                QtWidgets.QMessageBox.critical(self, "Error", f"Failed to prepare session:\n{e}")
+            return False
+
+    def _on_snap_now(self):
+        frame = self.camera.get_frame()
+        if frame is None:
+            QtWidgets.QMessageBox.warning(self, "Warning", "No camera frame available!")
+            return
+
+        if not self.ensure_session():
+            return
+
+        folder_name = self.folder_combo.currentText()
+
+    
+        snap = frame.copy()
+
+        ref1_for_visual = self._saved_ref_box1 or getattr(self.detector, "ref_box", None)
+
+        if self.grid_check.isChecked():
+            if ref1_for_visual is not None:
+                self._draw_centered_grid(snap, ref1_for_visual)
+                self._draw_ref1_box(snap, ref1_for_visual)
+
+            if self._saved_ref_box2 is not None and ref1_for_visual is not None:
+                self._draw_ref2_projected_boxes(
+                    snap, ref1_for_visual, self._saved_ref_box2
+                )
+                self._draw_ref2_box(snap, self._saved_ref_box2)
+
+        saved_with_bbox = utils.save_manual_snapshot(
+            snap,
+            folder_name,
+            day_folder=self.collect_folder,
+            blur_threshold=0.0
+        )
+
+        if saved_with_bbox:
+            self._add_thumb(snap, folder_name)
+            QtWidgets.QMessageBox.information(
+                self,
+                "Snapshot Saved",
+                f"Annotated image saved in folder:\n{os.path.join(self.collect_folder, folder_name)}"
+            )
+
+    def _on_open_folder(self):
+        folder = utils.CURRENT_SESSION or os.path.abspath(".")
+        if sys.platform.startswith("win"):
+            os.startfile(folder)
+        elif sys.platform.startswith("darwin"):
+            os.system(f"open '{folder}'")
+        else:
+            os.system(f"xdg-open '{folder}'")
+
+    def _on_grid_toggled(self, checked: bool):
+     
+        if getattr(self, "detector", None) is not None:
+            self.detector.set_show_grid(False)
+
+        if not checked:
+            self._exit_ref_edit_mode()
+
+        if self._last_display_frame is not None:
+            lf = self._last_display_frame.copy()
+
+            ref1_for_visual = self._saved_ref_box1 or getattr(self.detector, "ref_box", None)
+            allow_grid_now = checked and not self._hide_prev_grid
+
+            if allow_grid_now:
+                if ref1_for_visual is not None:
+                    self._draw_centered_grid(lf, ref1_for_visual)
+                    self._draw_ref1_box(lf, ref1_for_visual)
+
+                if self._saved_ref_box2 is not None and ref1_for_visual is not None:
+                    self._draw_ref2_projected_boxes(
+                        lf, ref1_for_visual, self._saved_ref_box2
+                    )
+                    self._draw_ref2_box(lf, self._saved_ref_box2)
+
+                self._draw_handles_if_needed(lf)
+
+            self._show_frame(lf)
+
+    def _load_model(self):
+        def get_model_path():
+            if getattr(sys, "frozen", False):
+                base_path = sys._MEIPASS
+            else:
+                base_path = os.path.dirname(__file__)
+            return os.path.join(base_path, "models", "my_model.pt")
+
+        model_path = get_model_path()
+
+        try:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+
+            self.detector = Detector(
+                model_path=model_path,
+                conf_threshold=float(self.conf_spin.value()),
+                area_threshold=float(self.area_spin.value()),
+                blur_threshold=float(self.blur_spin.value())
+            )
+
+            self.detector.model.to(device)
+            self.detector.set_show_grid(False)
+
+            self.model_status_lbl.setText(
+                f"Model: Loaded ✅ ({'GPU' if device == 'cuda' else 'CPU'})"
+            )
+
+            self._create_worker()
+
+            if self._saved_ref_box1:
+                self.detector.set_reference_box(self._saved_ref_box1)
+                self.ref1_lbl.setText("Ref1: ✅ Set")
+
+      
+            write_detection_state(utils.CURRENT_SESSION, "ON")
+
+            logger.info("Model loaded successfully")
+
+        except Exception:
+            logger.exception("Detector init failed")
+            self.detector = None
+            self.model_status_lbl.setText("Model: Failed ❌")
+            self._destroy_worker()
+
+    def _unload_model(self):
+        self._destroy_worker()
+        self.detector = None
+        self.model_status_lbl.setText("Model: Unloaded ❌")
+
+ 
+        write_detection_state(utils.CURRENT_SESSION, "OFF")
+
+        logger.info("Model unloaded.")
+
+
+    def _label_local_to_image_xy(self, label_local: QtCore.QPoint):
+        if self._view_roi is None or self.video_lbl.pixmap() is None:
+            return None
+
+        lw, lh = self.video_lbl.width(), self.video_lbl.height()
+        lx = min(max(label_local.x(), 0), lw - 1)
+        ly = min(max(label_local.y(), 0), lh - 1)
+
+        vx1, vy1, vw, vh = self._view_roi
+
+        if not self._render_map:
+            rx = lx / max(1, lw)
+            ry = ly / max(1, lh)
+            img_x = int(vx1 + rx * vw)
+            img_y = int(vy1 + ry * vh)
+            return img_x, img_y
+
+        mode = self._render_map.get("mode")
+
+        if mode == "fit":
+            pw = max(1, int(self._render_map.get("pw", lw)))
+            ph = max(1, int(self._render_map.get("ph", lh)))
+            ox = int(self._render_map.get("ox", 0))
+            oy = int(self._render_map.get("oy", 0))
+
+            lx_clamped = min(max(lx, ox), ox + pw - 1)
+            ly_clamped = min(max(ly, oy), oy + ph - 1)
+
+            rx = (lx_clamped - ox) / float(pw)
+            ry = (ly_clamped - oy) / float(ph)
+
+            img_x = int(vx1 + rx * vw)
+            img_y = int(vy1 + ry * vh)
+            return img_x, img_y
+
+        if mode == "fill":
+            s = float(self._render_map.get("s", 1.0))
+            scaled_w = max(1, int(self._render_map.get("scaled_w", lw)))
+            scaled_h = max(1, int(self._render_map.get("scaled_h", lh)))
+            crop_x = int(self._render_map.get("crop_x", 0))
+            crop_y = int(self._render_map.get("crop_y", 0))
+
+            sx = lx + crop_x
+            sy = ly + crop_y
+
+            sx = min(max(sx, 0), scaled_w - 1)
+            sy = min(max(sy, 0), scaled_h - 1)
+            rx = sx / float(scaled_w)
+            ry = sy / float(scaled_h)
+            img_x = int(vx1 + rx * vw)
+            img_y = int(vy1 + ry * vh)
+            return img_x, img_y
+
+        rx = lx / max(1, lw)
+        ry = ly / max(1, lh)
+        img_x = int(vx1 + rx * vw)
+        img_y = int(vy1 + ry * vh)
+        return img_x, img_y
+
+    def _exit_ref_edit_mode(self):
+        self.ref_edit_mode = False
+        self._edit_active = False
+        self._edit_handle = None
+        self._edit_last_img_pt = None
+        self._edit_start_box = None
+        self._edit_start_proj_box = None
+        self._edit_cell_box = None
+        self._edit_is_projected = False
+
+if __name__ == "__main__":
+
+    app = QtWidgets.QApplication(sys.argv)
+    w = MainWindow()
+    w.show()
+    sys.exit(app.exec_())
+
+
+

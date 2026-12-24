@@ -1,0 +1,410 @@
+{
+    "tink_id": "TINK04",
+    "current_inspection_mode": "Die Count",
+    "paths": {
+        "root_data_dir": "\\\\myse02nfcifs\\ISMF_InkDot\\Data",
+        "tink_dir": "\\\\myse02nfcifs\\ISMF_InkDot\\Data\\{tink_id}",
+        "logs_dir": "\\\\myse02nfcifs\\ISMF_InkDot\\Log\\{tink_id}"
+    },
+    "paths_by_mode": {
+        "IDI": {
+            "root_data_dir": "\\\\myse02nfcifs\\ISMF_InkDot\\Data",
+            "tink_dir": "\\\\myse02nfcifs\\ISMF_InkDot\\Data\\{tink_id}",
+            "logs_dir": "\\\\myse02nfcifs\\ISMF_InkDot\\Log\\{tink_id}"
+        },
+        "Die Count": {
+            "root_data_dir": "\\\\myse02nfcifs\\ISMF_InkDot\\IDC\\Data",
+            "tink_dir": "\\\\myse02nfcifs\\ISMF_InkDot\\IDC\\Data\\{tink_id}",
+            "logs_dir": "\\\\myse02nfcifs\\ISMF_InkDot\\Log\\{tink_id}"
+        }
+    },
+    "control_map": {
+        "ori_cmap": "\\\\myse01ws2016\\Setup_CM",
+        "new_cmap": "\\\\myse01ws2016\\Setup_CM"
+    },
+    "logging": {
+        "level": "INFO"
+    },
+    "camera_by_mode": {
+        "IDI": {
+            "index": 0,
+            "width": 854,
+            "height": 480,
+            "fps": 0,
+            "backend": "opencv"
+        },
+        "Die Count": {
+            "index": 0,
+            "width": 854,
+            "height": 480,
+            "fps": 0,
+            "backend": "opencv"
+        }
+    },
+    "mapper": {
+        "title_re": "Mapper.NET.*",
+        "dialog_re": "Prober.*"
+    },
+    "ui": {
+        "continue_countdown_seconds": 2,
+        "fill_label": false,
+        "expand_password": "1"
+    },
+    "network": {
+        "enable_server": true,
+        "host": "127.0.0.1",
+        "port": 4000,
+        "heartbeat_interval": 600.0,
+        "inactivity_disconnect_timeout_seconds": 900,
+        "protocol": {
+            "field_separator": " ",
+            "assignment": "=",
+            "line_ending": "\n",
+            "receive": {
+                "default_fields": [
+                    "CMD",
+                    "MID",
+                    "TID",
+                    "INST_NAME"
+                ],
+                "commands": {
+                    "START_LOT": [
+                        "CMD",
+                        "MID",
+                        "TID",
+                        "CONTROL_MAP_NAME",
+                        "DEVICE_NAME",
+                        "LOT_NAME",
+                        "INST_NAME"
+                    ],
+                    "START_WAFER": [
+                        "CMD",
+                        "MID",
+                        "TID",
+                        "WAFER_ID",
+                        "INST_NAME"
+                    ],
+                    "INSP_TEST": [
+                        "CMD",
+                        "MID",
+                        "TID",
+                        "POS",
+                        "INST_NAME"
+                    ],
+                    "INSP_SKIP": [
+                        "CMD",
+                        "MID",
+                        "TID",
+                        "POS",
+                        "INST_NAME"
+                    ],
+                    "END_LOT": [
+                        "CMD",
+                        "MID",
+                        "TID",
+                        "LOT_NAME",
+                        "INST_NAME"
+                    ],
+                    "INKDOT_DISTANCE": [
+                        "CMD",
+                        "MID",
+                        "TID",
+                        "CONTROL_MAP_NAME",
+                        "DEVICE_NAME",
+                        "LOT_NAME",
+                        "WAFER_ID",
+                        "POS",
+                        "INST_NAME"
+                    ]
+                }
+            },
+            "response": {
+                "default_fields": [
+                    "CMD",
+                    "MID",
+                    "TID",
+                    "INST_NAME",
+                    "ECD",
+                    "ETX"
+                ],
+                "commands": {
+                    "START_LOT": [
+                        "CMD",
+                        "MID",
+                        "TID",
+                        "DEVICE_NAME",
+                        "LOT_NAME",
+                        "INST_NAME",
+                        "ECD",
+                        "ETX"
+                    ],
+                    "START_WAFER": [
+                        "CMD",
+                        "MID",
+                        "TID",
+                        "WAFER_ID",
+                        "INST_NAME",
+                        "ECD",
+                        "ETX"
+                    ],
+                    "INSP_TEST": [
+                        "CMD",
+                        "MID",
+                        "TID",
+                        "POS",
+                        "INST_NAME",
+                        "ECD",
+                        "ETX",
+                        "RESULT"
+                    ],
+                    "INSP_SKIP": [
+                        "CMD",
+                        "MID",
+                        "TID",
+                        "POS",
+                        "INST_NAME",
+                        "ECD",
+                        "ETX",
+                        "RESULT"
+                    ],
+                    "END_LOT": [
+                        "CMD",
+                        "MID",
+                        "TID",
+                        "LOT_NAME",
+                        "INST_NAME",
+                        "ECD",
+                        "ETX"
+                    ],
+                    "INKDOT_DISTANCE": [
+                        "CMD",
+                        "MID",
+                        "TID",
+                        "INST_NAME",
+                        "ECD",
+                        "ETX",
+                        "RESULT"
+                    ]
+                },
+                "unknown_command": [
+                    "CMD",
+                    "MID",
+                    "TID",
+                    "INST_NAME",
+                    "ECD",
+                    "ETX"
+                ]
+            }
+        }
+    },
+    "command_codes": {
+        "START_LOT": {
+            "ecd": {
+                "success": 0,
+                "invalid_parameter": 1
+            },
+            "etx": {
+                "success": 0
+            }
+        },
+        "START_WAFER": {
+            "ecd": {
+                "success": 0,
+                "invalid_parameter": 1
+            },
+            "etx": {
+                "success": 0,
+                "model_unloaded": 1,
+                "blurry_image": 2,
+                "refs_not_drawn": 3
+            }
+        },
+        "INSP_TEST": {
+            "ecd": {
+                "success": 0,
+                "invalid_parameter": 1
+            },
+            "etx": {
+                "ok": 0,
+                "model_unloaded": 1,
+                "blurry_image": 2,
+                "refs_not_drawn": 3,
+                "small_defect": 4,
+                "offset_detected": 5,
+                "bad_shape": 6
+            }
+        },
+        "INSP_SKIP": {
+            "ecd": {
+                "success": 0,
+                "invalid_parameter": 1
+            },
+            "etx": {
+                "ok": 0,
+                "model_unloaded": 1,
+                "blurry_image": 2,
+                "refs_not_drawn": 3
+            }
+        },
+        "END_LOT": {
+            "ecd": {
+                "success": 0,
+                "invalid_parameter": 1
+            },
+            "etx": {
+                "success": 0,
+                "failure_to_clear": 1
+            }
+        },
+        "INKDOT_DISTANCE": {
+            "ecd": {
+                "success": 0,
+                "unsupported_command": 99
+            },
+            "etx": {
+                "ok": 0
+            }
+        }
+    },
+    "timeouts": {
+        "end_lot_cleanup_seconds": 10
+    },
+    "detection_controls": {
+        "ink_conf_pct": 38.0,
+        "shape_conf_pct": 85.0,
+        "area_pct": 0.0,
+        "blur_variance": 0.0,
+        "detect_shape": true,
+        "detect_small": true,
+        "detect_intersect": true,
+        "detect_missing": true,
+        "show_grid_refs": true,
+        "force_pass_mode": false
+    },
+    "IDI_MODE": {
+        "detection": {
+            "iou_nms_threshold": 0.1,
+            "blur_variance_threshold": 0,
+            "greyscale_intensity_min_pct": 70,
+            "greyscale_intensity_max_pct": 100,
+            "greyscale_coverage_fail_min_pct": 0.0,
+            "greyscale_coverage_fail_max_pct": 3.0,
+            "enable_greyscale_detection": true,
+            "missing_detection_response_delay_sec": 0.1,
+            "inference_detection_response_delay_sec": 0.1,
+            "ignore_shape_violations_by_control_map": {
+                "AD77": 5
+            },
+            "ref1_label_margin_pct": 10.0
+        },
+        "enabled_etx_codes": {
+            "global": {
+                "success": true,
+                "ok": true,
+                "failure_to_clear": true,
+                "model_unloaded": true,
+                "blurry_image": true,
+                "refs_not_drawn": true,
+                "small_defect": true,
+                "offset_detected": true,
+                "bad_shape": true,
+                "unsupported_command": true
+            },
+            "START_LOT": {
+                "success": true
+            },
+            "START_WAFER": {
+                "success": true,
+                "model_unloaded": true,
+                "blurry_image": true,
+                "refs_not_drawn": true
+            },
+            "INSP_TEST": {
+                "ok": true,
+                "model_unloaded": true,
+                "blurry_image": true,
+                "refs_not_drawn": true,
+                "small_defect": true,
+                "offset_detected": true,
+                "bad_shape": true,
+                "missing_ink": true
+            },
+            "INSP_SKIP": {
+                "ok": true,
+                "model_unloaded": true,
+                "blurry_image": true,
+                "refs_not_drawn": true,
+                "missing_ink": true
+            },
+            "END_LOT": {
+                "success": true,
+                "failure_to_clear": true
+            },
+            "INKDOT_DISTANCE": {
+                "ok": true
+            }
+        }
+    },
+    "DIE_COUNT_MODE": {
+        "detection": {
+            "iou_nms_threshold": 0.1,
+            "blur_variance_threshold": 0,
+            "greyscale_intensity_min_pct": 70,
+            "greyscale_intensity_max_pct": 100,
+            "greyscale_coverage_fail_min_pct": 50.0,
+            "greyscale_coverage_fail_max_pct": 50.0,
+            "enable_greyscale_detection": true,
+            "missing_detection_response_delay_sec": 1.0,
+            "ref1_label_margin_pct": 10.0,
+            "intersect_size_acceptance_pct": 78.0,
+            "contamination_size_pct": 78.0
+        },
+        "enabled_etx_codes": {
+            "global": {
+                "success": false,
+                "ok": false,
+                "failure_to_clear": false,
+                "model_unloaded": false,
+                "blurry_image": true,
+                "refs_not_drawn": true,
+                "small_defect": false,
+                "offset_detected": false,
+                "bad_shape": false,
+                "unsupported_command": false
+            },
+            "START_LOT": {
+                "success": false
+            },
+            "START_WAFER": {
+                "success": false,
+                "model_unloaded": false,
+                "blurry_image": true,
+                "refs_not_drawn": true
+            },
+            "INSP_TEST": {
+                "ok": false,
+                "model_unloaded": false,
+                "blurry_image": true,
+                "refs_not_drawn": false,
+                "small_defect": false,
+                "offset_detected": false,
+                "bad_shape": false,
+                "missing_ink": true
+            },
+            "INSP_SKIP": {
+                "ok": false,
+                "model_unloaded": false,
+                "blurry_image": true,
+                "refs_not_drawn": false,
+                "missing_ink": true
+            },
+            "END_LOT": {
+                "success": false,
+                "failure_to_clear": false
+            },
+            "INKDOT_DISTANCE": {
+                "ok": false
+            }
+        }
+    }
+}

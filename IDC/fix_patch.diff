@@ -1,0 +1,43 @@
+*** Begin Patch
+*** Update File: c:\Syad\Inking Detection 1\Inking Detection 1\Inking_Detection_1.py
+@@
+-                            if cols == 1 and rows == 1:
+-                                try:
+-                                    import xml.etree.ElementTree as ET
+-                                    tree_src = ET.parse(input_path)
+-                                    root_src = tree_src.getroot()
+-                                    data_elem = root_src.find('.//data')
+-                                    if data_elem is not None:
+-                                        for row_elem in data_elem.findall('row'):
+-                                            inner = row_elem.text or ''
+-                                            row_elem.text = ''.join('X' if (c == '0' or c.upper() == 'T') else c for c in inner)
+-                                    output_path.parent.mkdir(parents=True, exist_ok=True)
+-                                    tree_src.write(output_path, encoding='utf-8', xml_declaration=True)
+-                                    generated_path = output_path
+-                                    simple_mode_success = True
+-                                except Exception:
+-                                    logging.exception('1x1 simple cmap generation failed; falling back to pattern generator')
+-                                    generated_path = generate_cmap(
+-                                        input_path=input_path,
+-                                        output_path=output_path,
+-                                        width=gen_g,
+-                                        height=gen_h,
+-                                        start_index=1,
+-                                        marking_char='X',
+-                                    )
+-                            else:
++                            if cols == 1 and rows == 1:
++                                import xml.etree.ElementTree as ET
++                                tree_src = ET.parse(input_path)
++                                root_src = tree_src.getroot()
++                                data_elem = root_src.find('.//data')
++                                if data_elem is not None:
++                                    for row_elem in data_elem.findall('row'):
++                                        inner = row_elem.text or ''
++                                        row_elem.text = ''.join('X' if (c == '0' or c.upper() == 'T') else c for c in inner)
++                                output_path.parent.mkdir(parents=True, exist_ok=True)
++                                tree_src.write(output_path, encoding='utf-8', xml_declaration=True)
++                                generated_path = output_path
++                                simple_mode_success = True
++                            else:
+*** End Patch

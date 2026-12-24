@@ -1,0 +1,9 @@
+{
+    "UserId": "INK000",
+    "Pwd": "ink1290$",
+    "LotId": "LOT1",
+    "EqpId": "DEV1",
+    "WaferIDs": ["LOT1.1"],
+    "GoodDieCount": ["7"],
+    "comment": "Total Inked DIe"
+}

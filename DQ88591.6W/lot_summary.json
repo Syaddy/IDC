@@ -1,0 +1,9 @@
+{
+    "UserId": "INK000",
+    "Pwd": "ink1290$",
+    "LotId": "DQ88591.6W",
+    "EqpId": "TINK04",
+    "WaferIDs": ["DQ88591.1","DQ88591.21"],
+    "GoodDieCount": ["0","0"],
+    "comment": "Total Inked DIe"
+}

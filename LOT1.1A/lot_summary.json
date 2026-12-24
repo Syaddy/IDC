@@ -1,0 +1,9 @@
+{
+    "UserId": "INK000",
+    "Pwd": "ink1290$",
+    "LotId": "LOT1.1A",
+    "EqpId": "TINK04",
+    "WaferIDs": ["LOT1.1","LOT1.2","LOT1.3","LOT1.4","LOT1.5","LOT1.6","LOT1.7","LOT1.8","LOT1.9","LOT1.10","LOT1.11","LOT1.12","LOT1.13","LOT1.14","LOT1.15","LOT1.16","LOT1.17","LOT1.18","LOT1.19","LOT1.20","LOT1.21","LOT1.22","LOT1.23","LOT1.24","LOT1.25"],
+    "GoodDieCount": ["0","0","0","0","0","0","0","0","0","0","0","0","0","0","0","0","0","0","0","0","0","0","0","0","0"],
+    "comment": "Total Inked DIe"
+}
