@@ -1240,7 +1240,6 @@ class EndLotCommand:
         pass_locations = set()
         fail_locations = set()
         pass_locations_by_image = {}
-        pass_without_location = 0
         fail_without_location = 0
 
         image_extensions = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')
@@ -1339,7 +1338,10 @@ class EndLotCommand:
                         pass_locations_by_image.setdefault(name, set()).add(location)
                         fail_locations.discard(location)
                     else:
-                        pass_without_location += 1
+                        logging.warning(
+                            'Ignoring green image without a die location in die-count report: %s',
+                            image_path,
+                        )
                 elif cv2.countNonZero(red) > 0:
                     if location:
                         if location not in pass_locations:
@@ -1349,7 +1351,7 @@ class EndLotCommand:
             except Exception:
                 continue
 
-        pass_count = len(pass_locations) + pass_without_location
+        pass_count = len(pass_locations)
         fail_count = len(fail_locations) + fail_without_location
 
         target = os.path.join(wafer_folder, 'die_count.txt')

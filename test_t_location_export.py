@@ -1804,6 +1804,29 @@ def test_die_count_report_counts_unique_pass_locations(tmp_path):
     assert "FAIL_LOCATIONS=NONE" not in content
 
 
+def test_die_count_report_ignores_green_images_without_die_locations(tmp_path):
+    wafer_folder = tmp_path / "wafer"
+    wafer_folder.mkdir()
+    locations = [f"X{x}Y0" for x in range(10)]
+    t_report = wafer_folder / "wafer_t_locations.txt"
+    t_report.write_text("\n".join(locations) + "\n", encoding="utf-8")
+
+    green_image = np.zeros((40, 40, 3), dtype=np.uint8)
+    cv2.rectangle(green_image, (5, 5), (30, 30), (0, 255, 0), -1)
+    for location in locations:
+        cv2.imwrite(str(wafer_folder / f"{location}.png"), green_image)
+    # Auxiliary green images are not die records because they lack a location.
+    cv2.imwrite(str(wafer_folder / "overview.png"), green_image)
+
+    handler = EndLotCommand(main_window=SimpleNamespace(_wafer_control_map_name="FET_TEST"))
+    report_path = handler._write_die_count_report(str(wafer_folder), str(t_report))
+    content = Path(report_path).read_text(encoding="utf-8")
+
+    assert "PASS=10" in content
+    assert "GOOD DIE COUNT=0" in content
+    assert "overview.png" not in content
+
+
 def test_die_count_report_filters_sidecar_pass_locations_by_wafer_t_locations(tmp_path):
     wafer_folder = tmp_path / "wafer"
     wafer_folder.mkdir()
