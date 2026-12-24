@@ -10386,11 +10386,11 @@ class MainWindow(QtWidgets.QWidget):
         self._proj_pairs_cache = []
 
         # Draw grid only in Die Count mode when enabled (FIRST, so ref box draws on top)
-            if allow_grid_now:
-                if is_die_count_mode and self._saved_ref_box1 is not None:
-                    self._draw_die_count_grid(light_frame, draw_stats=True)
+        if allow_grid_now:
+            if is_die_count_mode and self._saved_ref_box1 is not None:
+                self._draw_die_count_grid(light_frame, draw_stats=True)
             self._draw_handles_if_needed(light_frame)
-        
+
         # Draw reference boxes AFTER grid so they stay on top and visible
         if self._saved_ref_box1 is not None:
             violation_type = 'missing' if self._ref_box_turn_red else None
